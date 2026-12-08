@@ -1,0 +1,83 @@
+name: olliecode-ci
+
+# Focused verification for the Olliecode feature branch. The upstream
+# check-test workflow is tuned for the project's Blacksmith runners and runs
+# the whole monorepo suite; this one proves the new modules, their type
+# surface and a compiled CLI on stock GitHub runners.
+
+on:
+  push:
+    branches:
+      - feat/olliecode-feature-integration
+  pull_request:
+    branches:
+      - dev
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  unit:
+    name: olliecode unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Run Olliecode tests
+        working-directory: packages/core
+        run: bun test src/olliecode
+
+  typecheck:
+    name: typecheck (core, cli)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Typecheck core
+        working-directory: packages/core
+        run: bun run typecheck
+
+      - name: Typecheck cli
+        working-directory: packages/cli
+        run: bun run typecheck
+
+  build:
+    name: compile cli (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Build single-target CLI
+        working-directory: packages/cli
+        run: bun run script/build.ts --single --skip-install
+
+      - name: Smoke test the binary
+        working-directory: packages/cli
+        run: |
+          BIN="dist/cli-linux-x64/bin/opencode"
+          test -x "$BIN"
+          "$BIN" --version
+          "$BIN" olliecode show --json | head -c 200

@@ -72,6 +72,16 @@ const Handlers = Runtime.handlers(Commands, {
     "heap-dump": () => import("./commands/handlers/debug/heap-dump"),
     paths: () => import("./commands/handlers/debug/paths"),
   },
+  olliecode: {
+    show: () => import("./commands/handlers/olliecode/show"),
+    get: () => import("./commands/handlers/olliecode/get"),
+    set: () => import("./commands/handlers/olliecode/set"),
+    validate: () => import("./commands/handlers/olliecode/validate"),
+    profiles: () => import("./commands/handlers/olliecode/profiles"),
+    identity: () => import("./commands/handlers/olliecode/identity"),
+    proxy: () => import("./commands/handlers/olliecode/proxy"),
+    env: () => import("./commands/handlers/olliecode/env"),
+  },
   mcp: {
     list: () => import("./commands/handlers/mcp/list"),
     add: () => import("./commands/handlers/mcp/add"),

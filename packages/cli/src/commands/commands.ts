@@ -186,6 +186,62 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         }),
       ],
     }),
+    Spec.make("olliecode", {
+      description: "Manage Olliecode settings: prompt profiles, instruction files, quota, identity and proxies",
+      commands: [
+        Spec.make("show", {
+          description: "Show stored settings",
+          params: {
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Print JSON"), Flag.withDefault(false)),
+          },
+        }),
+        Spec.make("get", {
+          description: "Read one setting by dot path",
+          params: {
+            key: Flag.String("key").pipe(Flag.withDescription("Setting path, for example quota.maxAttempts")),
+          },
+        }),
+        Spec.make("set", {
+          description: "Write one setting by dot path",
+          params: {
+            key: Flag.String("key").pipe(Flag.withDescription("Setting path, for example quota.maxAttempts")),
+            value: Flag.String("value").pipe(Flag.withDescription("Value; JSON is accepted for arrays and objects")),
+          },
+        }),
+        Spec.make("validate", {
+          description: "Validate stored settings and print problems",
+        }),
+        Spec.make("profiles", {
+          description: "List prompt profiles",
+          params: {
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Print JSON"), Flag.withDefault(false)),
+          },
+        }),
+        Spec.make("identity", {
+          description: "Show or reset the local installation identity",
+          params: {
+            reset: Flag.Boolean("reset").pipe(
+              Flag.withDescription("Create a new installation id and discard the old one"),
+              Flag.withDefault(false),
+            ),
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Print JSON"), Flag.withDefault(false)),
+          },
+        }),
+        Spec.make("proxy", {
+          description: "Resolve the proxy for a URL",
+          params: {
+            url: Flag.String("url").pipe(Flag.withDescription("Target URL")),
+            provider: Flag.String("provider").pipe(
+              Flag.withDescription("Provider id for per-provider overrides"),
+              Flag.optional,
+            ),
+          },
+        }),
+        Spec.make("env", {
+          description: "Print proxy environment variables for the stored settings",
+        }),
+      ],
+    }),
     Spec.make("auth", {
       description: "manage integrations and credentials",
       globalFlags: ServerFlags,
