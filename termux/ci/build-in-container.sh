@@ -127,8 +127,9 @@ echo "=== publishing artifact ==="
 cp "$BIN" /out/opencode
 chmod 0755 /out/opencode
 "$BIN" --version > /out/version.txt
-sha256sum /out/opencode > /out/opencode.sha256
-tar -C /out -czf /out/opencode-termux-aarch64.tar.gz opencode
-sha256sum /out/opencode-termux-aarch64.tar.gz > /out/opencode-termux-aarch64.tar.gz.sha256
+cd /out
+sha256sum opencode > opencode.sha256
+tar -czf opencode-termux-aarch64.tar.gz opencode
+sha256sum opencode-termux-aarch64.tar.gz > opencode-termux-aarch64.tar.gz.sha256
 ls -la /out
 echo "=== done ==="
