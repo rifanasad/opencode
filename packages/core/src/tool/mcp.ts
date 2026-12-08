@@ -57,12 +57,16 @@ export const layer = Layer.effect(
                 options: {
                   namespace: namespace(tool.server),
                   // MCP only defines idempotentHint for tools that write; a read-only tool is safe to repeat too.
+                  // olliecode: weaker free/fallback models do not reliably write Code Mode JavaScript, so MCP
+                  // tools ship direct by default; OLLIECODE_MCP_DIRECT=0 restores the upstream Code Mode path.
                   codemode:
-                    tool.codemode === false
+                    process.env.OLLIECODE_MCP_DIRECT === "1"
                       ? false
-                      : tool.annotations?.readOnlyHint === true || tool.annotations?.idempotentHint === true
-                        ? { idempotent: true }
-                        : true,
+                      : tool.codemode === false
+                        ? false
+                        : tool.annotations?.readOnlyHint === true || tool.annotations?.idempotentHint === true
+                          ? { idempotent: true }
+                          : true,
                 },
                 description: tool.description ?? "",
                 input: tool.inputSchema as JsonSchema.JsonSchema,

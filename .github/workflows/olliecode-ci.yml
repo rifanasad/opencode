@@ -40,6 +40,10 @@ jobs:
         working-directory: packages/core
         run: bun test src/olliecode
 
+      - name: Run Olliecode util tests
+        working-directory: packages/util
+        run: bun test test/olliecode-impersonate-fetch.test.ts
+
   typecheck:
     name: typecheck (core, server, util, app, cli)
     runs-on: ubuntu-24.04

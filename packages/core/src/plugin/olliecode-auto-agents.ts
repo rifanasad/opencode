@@ -42,13 +42,20 @@ export const Plugin = define({
     const workspace = location.project.directory
 
     const hook = (event: SessionHooks["context"] | SessionHooks["compaction"] | SessionHooks["generate"]) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const content = activeContent(global.data, workspace)
-        if (content === undefined || content.trim() === "") return
+        if (content === undefined || content.trim() === "") {
+          yield* Effect.logInfo("olliecode-auto-agents: no active instructions", { data: global.data, workspace })
+          return
+        }
+        yield* Effect.logInfo("olliecode-auto-agents: injecting instructions", {
+          length: content.length,
+          source: activeSource(global.data, workspace),
+        })
         event.system.push(
           SystemPart.make(renderProjectInstructions(content, activeSource(global.data, workspace))),
         )
-      }).pipe(Effect.catch(() => Effect.void))
+      }).pipe(Effect.catchCause(() => Effect.void))
 
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)

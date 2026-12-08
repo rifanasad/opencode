@@ -1,5 +1,10 @@
 #!/usr/bin/env bun
 
+// olliEcode: must be the very first import so the globalThis.fetch override
+// runs before any effect/http FetchHttpClient layer captures a reference.
+// Lives in @opencode/util (which the CLI already depends on) and is
+// self-contained so the bundle resolves clean.
+import "@opencode/util/olliecode-bootstrap"
 import { ensurePluginRuntime } from "@opencode/plugin/runtime"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Cause, Effect } from "effect"
