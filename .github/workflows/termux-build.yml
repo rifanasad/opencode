@@ -1,0 +1,73 @@
+name: termux-build
+
+# Builds the CLI as a native Bionic aarch64 binary. The job runs on an arm64
+# runner and builds inside termux-docker, because a normal Linux container
+# cannot link against Bionic and stock Bun releases only target glibc/musl.
+#
+# The artifact is a compiled `opencode` that runs directly in Termux. It is not
+# a Debian package; install it on PATH and keep the matching sha256.
+
+on:
+  push:
+    branches:
+      - feat/olliecode-feature-integration
+  workflow_dispatch:
+
+concurrency:
+  group: termux-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bionic:
+    name: build bionic aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare output directory
+        run: |
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          chmod 0777 "$OUT"
+          # termux-docker drops inherited environment, so hand the values over
+          # through the writable mount.
+          {
+            echo "export OPENCODE_CHANNEL='termux'"
+            echo "export OPENCODE_VERSION='2.4.5-termux.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}'"
+          } > "$OUT/build-env.sh"
+          chmod 0644 "$OUT/build-env.sh"
+
+      - name: Build in termux-docker
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -w /workspace \
+            termux/termux-docker:aarch64 \
+            bash /workspace/termux/ci/build-in-container.sh
+
+      - name: Verify published artifact
+        run: |
+          OUT="$RUNNER_TEMP/out"
+          ls -la "$OUT"
+          test -x "$OUT/opencode"
+          cat "$OUT/version.txt"
+          cat "$OUT/opencode.sha256"
+          cat "$OUT/opencode-termux-aarch64.tar.gz.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-termux-aarch64
+          path: |
+            ${{ runner.temp }}/out/opencode
+            ${{ runner.temp }}/out/opencode.sha256
+            ${{ runner.temp }}/out/opencode-termux-aarch64.tar.gz
+            ${{ runner.temp }}/out/opencode-termux-aarch64.tar.gz.sha256
+            ${{ runner.temp }}/out/version.txt
+          retention-days: 14

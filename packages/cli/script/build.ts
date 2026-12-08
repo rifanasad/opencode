@@ -17,6 +17,13 @@ import { resolveRipgrep } from "./ripgrep"
 import { NativeArch } from "../../../script/native-arch"
 import { bundledModelsSnapshot, modelsSnapshotPlugin } from "../../core/script/models-snapshot"
 
+// Bionic has no prebuilt @opencode/pty or @parcel/watcher binaries. On Termux
+// both loaders degrade at runtime; elsewhere a failed pty resolution must stay
+// a hard build error. The CI container sets OPENCODE_TERMUX because it runs on
+// a Linux kernel even though every artifact it produces targets Bionic.
+const isTermux =
+  process.platform === "android" || process.env.TERMUX_VERSION !== undefined || process.env.OPENCODE_TERMUX === "1"
+
 const dir = path.resolve(import.meta.dirname, "..")
 const binary = "opencode"
 const outdir = path.resolve(
@@ -131,11 +138,16 @@ const wsReexportPlugin: BunPlugin = {
 }
 
 for (const item of targets) {
-  const opencodePty = await resolveOpencodePty({
-    platform: item.os,
-    arch: item.arch,
-    ...(item.os === "linux" ? { libc: item.abi ?? "glibc" } : {}),
-  })
+  // The published pty packages are glibc/musl only. Embedding one in a Bionic
+  // binary compiles but cannot exec, so a Termux build leaves it out and the
+  // server reports the pty service as unavailable.
+  const opencodePty = isTermux
+    ? undefined
+    : await resolveOpencodePty({
+        platform: item.os,
+        arch: item.arch,
+        ...(item.os === "linux" ? { libc: item.abi ?? "glibc" } : {}),
+      })
   const opencodePtyPlugin: BunPlugin = {
     name: "opencode-pty-binary",
     setup(build) {
@@ -176,7 +188,12 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     name: "parcel-watcher-binding",
     setup(build) {
       build.onLoad({ filter: /filesystem[/\\]watcher-binding\.ts$/ }, () => ({
-        contents: `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
+        // Bionic has no @parcel/watcher prebuilt. A default export that throws
+        // when called keeps watcher-binding.ts's guarded-require shape, so
+        // watcher.ts falls back to polling like a missing dependency.
+        contents: isTermux
+          ? `export default () => { throw new Error("opencode: @parcel/watcher has no android/bionic binding") }`
+          : `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
         loader: "js",
       }))
     },
@@ -184,7 +201,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
   // The machine link's Iroh binding: this target's native package is embedded, and a target with none (Intel Macs)
   // gets `undefined`, which the server takes as Iroh being unavailable.
   const irohPackage =
-    item.os === "darwin" && item.arch === "x64"
+    isTermux || (item.os === "darwin" && item.arch === "x64")
       ? undefined
       : `@number0/iroh-${item.os}-${item.arch}${item.os === "linux" ? `-${item.abi === "musl" ? "musl" : "gnu"}` : item.os === "win32" ? "-msvc" : ""}`
   const irohBindingPlugin: BunPlugin = {
@@ -218,9 +235,10 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     external: ["node-gyp"],
     format: "esm",
     minify: true,
-    bytecode: true,
+    // Bun's bytecode and chunk splitting are not reliable on Bionic.
+    bytecode: !isTermux,
     sourcemap: Script.channel === "dev" || Script.channel === "local" ? "inline" : "none",
-    splitting: true,
+    splitting: !isTermux,
     compile: {
       autoloadBunfig: false,
       autoloadDotenv: false,

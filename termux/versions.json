@@ -1,0 +1,16 @@
+{
+  "opencode": "2.4.5",
+  "opentui": {
+    "core": "0.9.12",
+    "keymap": "0.9.12",
+    "solid": "0.9.12",
+    "androidArm64Native": "0.9.12"
+  },
+  "bunTermux": {
+    "version": "1.4.5-patched"
+  },
+  "bunPty": {
+    "version": "0.4.11",
+    "assetUrl": "https://github.com/bd-loser/bun-termux/releases/download/bun-pty-v0.4.11/librust_pty_arm64_bionic.so"
+  }
+}
