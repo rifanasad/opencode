@@ -7,7 +7,6 @@ import { createHash, randomBytes } from "node:crypto"
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname as pathDirname, join as joinPath } from "node:path"
-import { installGlobalFetchOverride, installTorRoutingDispatcher } from "../olliecode-socks-dispatcher.js"
 import { ensureTor } from "../olliecode-tor.js"
 
 // DIAG file writer — stdout from the sidecar is captured by Electron and
@@ -200,15 +199,15 @@ export const Plugin = define({
     // the right path is to let HTTPS_PROXY=127.0.0.1:40000 (WARP local
     // proxy, set by fresh.ps1 on Electron relaunch) handle egress instead.
     //
-    // Opt back in via OLLIECODE_FORCE_TOR=1 (same flag the bootstrap
-    // module honours). Kept as a debugging escape hatch.
+    // The olliEcode transport owns opencode.ai egress: it reads
+    // OLLIECODE_FORCE_TOR / proxy env itself and opens one connection per
+    // attempt, so wrapping global fetch here would bypass that path and put
+    // the request back on an undici agent. Only the Tor daemon bootstrap
+    // below is still needed.
     if (process.env.OLLIECODE_FORCE_TOR === "1") {
-      const installRes = yield* Effect.promise(() => installTorRoutingDispatcher())
-      yield* Effect.logInfo("olliecode-ua-spoof: tor dispatcher install (OLLIECODE_FORCE_TOR=1)", installRes)
-      const fetchOverride = installGlobalFetchOverride()
-      yield* Effect.logInfo("olliecode-ua-spoof: global fetch override (OLLIECODE_FORCE_TOR=1)", fetchOverride)
+      yield* Effect.logInfo("olliecode-ua-spoof: Tor enabled; olliEcode transport dials SOCKS5 per attempt")
     } else {
-      yield* Effect.logInfo("olliecode-ua-spoof: Tor routing disabled; HTTPS_PROXY (from fresh.ps1) handles egress via WARP")
+      yield* Effect.logInfo("olliecode-ua-spoof: Tor routing disabled; olliEcode transport uses direct/proxy egress")
     }
     // Background bootstrap — fire-and-forget, logs its own outcome.
     //

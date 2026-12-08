@@ -3,9 +3,10 @@
 This fork adds a feature set on top of upstream opencode. Most features are off
 until configured. One exception follows the reference OllieCode fork: project
 instructions are re-injected on every request by default, because the upstream
-diff renderer can otherwise deliver nothing after compaction. Nothing here
-rotates identities, proxies or User-Agents to evade quotas. Quota handling waits
-or reports; it never impersonates another client.
+diff renderer can otherwise deliver nothing after compaction. opencode.ai
+traffic is served by a dedicated HTTP/1.1 transport: it can rotate egress
+(Tor circuit per 429 attempt) and shapes its TLS ClientHello like Bun's own
+BoringSSL stack. Everything else keeps the runtime's native fetch.
 
 ## Settings
 
@@ -129,6 +130,36 @@ Explicit HTTP, HTTPS and SOCKS5 proxies are supported. `noProxy` matches exact
 hosts, subdomains, `*`, and optional ports. Per-provider overrides win over the
 scheme defaults. SOCKS5 support depends on the HTTP client runtime.
 
+### olliEcode transport
+
+opencode.ai requests do not use Bun's fetch. `packages/util/src/olliecode-transport.ts`
+dials (direct, HTTP CONNECT, SOCKS4a, SOCKS5, SOCKS5 over Tor), performs one TLS
+handshake per request with Bun's cipher list and order pinned, writes a raw
+HTTP/1.1 request, bounds the wait for response headers, then streams the body
+without a read deadline. There is no pool, no keep-alive reuse and no HTTP/2:
+one request is one connection.
+
+Environment:
+
+- `OLLIECODE_EGRESS=direct|http|socks4a|socks5|tor` forces a dialect.
+- `OLLIECODE_PROXY`, `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` select a proxy.
+- `OLLIECODE_FORCE_TOR=1` dials Tor on `OLLIECODE_TOR_SOCKS_PORT` (default 9150)
+  and rotates with `SIGNAL NEWNYM` on `OLLIECODE_TOR_CONTROL_PORT` (default 9151).
+- `OLLIECODE_429_ATTEMPTS` (default 3, max 10), `OLLIECODE_429_MAX_WAIT_MS`
+  (default 8000), `OLLIECODE_429_RETRY=0`, `OLLIECODE_HEADERS_TIMEOUT_MS`
+  (default 30000).
+
+A 429 closes that response, rotates the route (fresh Tor isolation credentials
+plus NEWNYM), waits at most the cap, retries on a new TLS connection, and only
+then hands the request to the provider fallback.
+
+TLS delta against Bun fetch: the cipher suite list and order match. `node:tls`
+in Bun cannot emit `status_request` (extension 5) or
+`signed_certificate_timestamp` (extension 18), and the extension order differs
+slightly. Certificates are verified strictly for direct and Tor routes; there
+is no environment switch that disables verification. Tests may pass
+`tls.rejectUnauthorized: false` explicitly.
+
 ## CLI
 
 ```sh
@@ -155,6 +186,7 @@ command deletes or rewrites the source database.
 ## Tests
 
 ```sh
+cd packages/util && bun test test/olliecode-impersonate-fetch.test.ts
 cd packages/core && bun test src/olliecode
 cd packages/core && bun run typecheck
 cd packages/cli && bun run typecheck
