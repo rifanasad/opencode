@@ -23,6 +23,10 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
         url.pathname === "/api" ||
         url.pathname.startsWith("/api/") ||
         url.pathname.startsWith("/auth/") ||
+        // Olliecode reset and Auto JB routes must reach the API router instead of
+        // the app shell; the shell fallback answers every unknown path with index.html.
+        url.pathname === "/_olliecode" ||
+        url.pathname.startsWith("/_olliecode/") ||
         url.pathname === "/openapi.json"
       )
         return yield* api.pipe(
