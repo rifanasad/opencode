@@ -266,6 +266,17 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
             json: Flag.Boolean("json").pipe(Flag.withDescription("Print JSON"), Flag.withDefault(false)),
           },
         }),
+        Spec.make("backup", {
+          description: "Snapshot the session database into session-backups/",
+          params: {
+            keep: Flag.Int("keep").pipe(
+              Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
+              Flag.withDescription("Keep only the newest N snapshots after copying"),
+              Flag.optional,
+            ),
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Print JSON"), Flag.withDefault(false)),
+          },
+        }),
       ],
     }),
     Spec.make("auth", {

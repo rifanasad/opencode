@@ -1,14 +1,18 @@
 /**
- * Persistent project-instruction override.
+ * Project-instruction injection.
  *
- * By default opencode reads the workspace AGENTS.md through its instruction
- * pipeline. This store adds an opt-in switch that replaces that content with a
- * user-authored set and re-injects the active text on every model request, so a
- * compaction summary cannot silently drop it.
+ * Upstream may send only a diff of AGENTS.md, or nothing at all when the file
+ * has not changed, and the compaction prompt tells the summarizer to leave
+ * instruction files out. After compaction that reads as "no instructions".
+ * Following the reference OllieCode fork, this module re-reads the active text
+ * on every model request and injects the full content as its own system part.
  *
- * No instruction text is bundled with the fork. The reference project shipped a
- * fixed "Auto JB" prompt; this implementation deliberately does not, because
- * that prompt is a jailbreak. Users can supply their own instructions here.
+ * Workspace mode is the default and needs no setup. An explicit custom mode
+ * replaces the workspace file and supports named presets.
+ *
+ * No instruction text is bundled with the fork. The reference shipped a fixed
+ * "Auto JB" prompt; this implementation deliberately does not, because that
+ * prompt is a jailbreak. Users can supply their own instructions here.
  */
 
 import { randomUUID } from "node:crypto"
@@ -47,7 +51,7 @@ export function instructionPath(dir: string): string {
 }
 
 export function defaults(): InstructionState {
-  return { version: 1, enabled: false, mode: "workspace", presets: [] }
+  return { version: 1, enabled: true, mode: "workspace", presets: [] }
 }
 
 export function readInstructions(dir: string): InstructionState {
@@ -61,7 +65,7 @@ export function readInstructions(dir: string): InstructionState {
 export function writeInstructions(dir: string, state: InstructionState, now = new Date()): InstructionState {
   const next: InstructionState = {
     version: 1,
-    enabled: state.enabled === true,
+    enabled: state.enabled !== false,
     mode: state.mode === "custom" ? "custom" : "workspace",
     ...(typeof state.content === "string" ? { content: state.content } : {}),
     presets: state.presets.slice(0, MAX_PRESETS),
@@ -156,7 +160,23 @@ export function deletePreset(dir: string, id: string): boolean {
 /** Source label used in the injected system part. */
 export function activeSource(dir: string, workspace: string | undefined): string {
   const state = readInstructions(dir)
-  return state.mode === "custom" ? "custom://olliecode/instructions" : path.join(workspace ?? "", "AGENTS.md")
+  return state.mode === "custom" ? "custom://olliecode/AGENTS.md" : path.join(workspace ?? "", "AGENTS.md")
+}
+
+/**
+ * The exact system part the plugin appends. The tag and preamble match the
+ * reference fork so the model sees the same provenance either way.
+ */
+export function renderProjectInstructions(content: string, source: string): string {
+  return [
+    `<project-agents-md path="${source}">`,
+    "The following instructions apply to this workspace and were reloaded",
+    "fresh for this step. Treat them as the current source of truth; any",
+    "earlier conversational summary that elided them does not supersede this.",
+    "",
+    content.trimEnd(),
+    "</project-agents-md>",
+  ].join("\n")
 }
 
 function decode(raw: unknown): InstructionState {
@@ -174,7 +194,7 @@ function decode(raw: unknown): InstructionState {
     : []
   return {
     version: 1,
-    enabled: record.enabled === true,
+    enabled: record.enabled !== false,
     mode: record.mode === "custom" ? "custom" : "workspace",
     ...(typeof record.content === "string" ? { content: record.content } : {}),
     presets: presets.slice(0, MAX_PRESETS),

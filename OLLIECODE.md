@@ -1,9 +1,11 @@
 # Olliecode features
 
-This fork adds an opt-in feature set on top of upstream opencode. Every feature
-is off unless configured, and nothing here rotates identities, proxies or
-User-Agents to evade quotas. Quota handling waits or reports; it never
-impersonates another client.
+This fork adds a feature set on top of upstream opencode. Most features are off
+until configured. One exception follows the reference OllieCode fork: project
+instructions are re-injected on every request by default, because the upstream
+diff renderer can otherwise deliver nothing after compaction. Nothing here
+rotates identities, proxies or User-Agents to evade quotas. Quota handling waits
+or reports; it never impersonates another client.
 
 ## Settings
 
@@ -68,20 +70,34 @@ headings and paragraphs across those files are reported as warnings.
 
 The reference OllieCode fork re-injects the active project instructions on every
 model request so a compaction summary cannot drop them. This fork implements the
-same mechanism as an opt-in switch:
+same mechanism, on by default, with the same system-part shape:
+
+```xml
+<project-agents-md path="/path/to/workspace/AGENTS.md">
+The following instructions apply to this workspace and were reloaded
+fresh for this step. Treat them as the current source of truth; any
+earlier conversational summary that elided them does not supersede this.
+
+...full AGENTS.md content...
+</project-agents-md>
+```
+
+The plugin appends that part on `context` (every step), `compaction` (the
+summary request itself) and `generate`. The workspace file is read fresh each
+time, so an edit between steps is picked up without a restart.
 
 ```sh
-opencode olliecode instructions --enable                 # re-read workspace AGENTS.md
+opencode olliecode instructions --disable                # opt out
+opencode olliecode instructions --enable                 # workspace AGENTS.md (default)
 opencode olliecode instructions --enable --file my.md    # use custom text
 opencode olliecode instructions --mode workspace         # switch back
-opencode olliecode instructions --disable
+opencode olliecode instructions --save-preset review     # save current custom text
+opencode olliecode instructions --preset <id>            # activate a preset
 opencode olliecode instructions --json
 ```
 
-The state lives in `<data-dir>/olliecode-instructions.json`. When enabled, the
-plugin appends a `<project-instructions>` system part on `context`, `compaction`
-and `generate` requests. The workspace file is read fresh each time; custom
-content is stored in the state file and can be saved as named presets.
+State lives in `<data-dir>/olliecode-instructions.json`. Custom content and
+presets are stored there; the workspace mode never copies the file.
 
 This fork does **not** bundle the reference's `abliterated-AGENTS.md` text. That
 text is a jailbreak prompt; shipping it would turn the toggle into a safety
@@ -124,7 +140,17 @@ opencode olliecode profiles [--json]
 opencode olliecode identity [--reset] [--json]
 opencode olliecode proxy --url https://api.openai.com/v1 --provider openai
 eval "$(opencode olliecode env)"
+opencode olliecode backup [--keep N] [--json]
+opencode olliecode instructions [--enable|--disable] [--file my.md] [--reset]
 ```
+
+### Session snapshots
+
+`olliecode backup` copies the live session database with SQLite `VACUUM INTO`
+into `<data-dir>/session-backups/sessions-<timestamp>.db`. The result has no WAL
+dependency, is owner-only (`0600`), and can be opened offline or copied back.
+`--keep N` prunes older snapshots after the new one is written. Nothing in this
+command deletes or rewrites the source database.
 
 ## Tests
 

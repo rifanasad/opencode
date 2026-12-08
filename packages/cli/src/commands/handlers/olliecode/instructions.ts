@@ -71,7 +71,7 @@ export default Runtime.handler(
     }
     process.stdout.write(`enabled: ${state.enabled}\n`)
     process.stdout.write(`mode:    ${state.mode}\n`)
-    process.stdout.write(`content: ${state.content === undefined ? "bundled workspace file" : `${state.content.length} characters`}\n`)
+    process.stdout.write(`content: ${state.content === undefined ? "workspace AGENTS.md" : `${state.content.length} characters`}\n`)
     process.stdout.write(`presets: ${state.presets.length}\n`)
     for (const preset of state.presets) process.stdout.write(`  ${preset.id}  ${preset.name}\n`)
   }),

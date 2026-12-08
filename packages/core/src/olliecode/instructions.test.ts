@@ -17,6 +17,7 @@ import {
   setMode,
   usePreset,
   writeInstructions,
+  renderProjectInstructions,
 } from "./instructions"
 
 function tempDir(): string {
@@ -24,9 +25,13 @@ function tempDir(): string {
 }
 
 describe("instruction state", () => {
-  test("defaults to disabled workspace mode", () => {
+  test("defaults to injecting the workspace AGENTS.md", () => {
     const dir = tempDir()
+    const workspace = tempDir()
+    fs.writeFileSync(path.join(workspace, "AGENTS.md"), "Project rules.")
     expect(readInstructions(dir)).toEqual(defaults())
+    expect(defaults().enabled).toBe(true)
+    expect(activeContent(dir, workspace)).toBe("Project rules.")
     expect(activeContent(dir, "/workspace")).toBeUndefined()
   })
 
@@ -38,10 +43,12 @@ describe("instruction state", () => {
     expect(fs.statSync(instructionPath(dir)).mode & 0o777).toBe(0o600)
   })
 
-  test("reads the workspace AGENTS.md only when enabled", () => {
+  test("reads the workspace AGENTS.md and honours the disable switch", () => {
     const dir = tempDir()
     const workspace = tempDir()
     fs.writeFileSync(path.join(workspace, "AGENTS.md"), "  Project rules.  ")
+    expect(activeContent(dir, workspace)).toBe("Project rules.")
+    setEnabled(dir, false)
     expect(activeContent(dir, workspace)).toBeUndefined()
     setEnabled(dir, true)
     expect(activeContent(dir, workspace)).toBe("Project rules.")
@@ -55,7 +62,7 @@ describe("instruction state", () => {
     setEnabled(dir, true)
     setContent(dir, "Custom rules.")
     expect(activeContent(dir, workspace)).toBe("Custom rules.")
-    expect(activeSource(dir, workspace)).toBe("custom://olliecode/instructions")
+    expect(activeSource(dir, workspace)).toBe("custom://olliecode/AGENTS.md")
     resetContent(dir)
     expect(activeContent(dir, workspace)).toBe("Project rules.")
   })
@@ -80,6 +87,24 @@ describe("instruction state", () => {
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(instructionPath(dir), "{")
     expect(readInstructions(dir)).toEqual(defaults())
+  })
+
+  test("renders the reference project-agents-md system part", () => {
+    const rendered = renderProjectInstructions("Use tabs.\n", "/w/AGENTS.md")
+    expect(rendered).toBe(
+      [
+        '<project-agents-md path="/w/AGENTS.md">',
+        "The following instructions apply to this workspace and were reloaded",
+        "fresh for this step. Treat them as the current source of truth; any",
+        "earlier conversational summary that elided them does not supersede this.",
+        "",
+        "Use tabs.",
+        "</project-agents-md>",
+      ].join("\n"),
+    )
+    expect(renderProjectInstructions("  Custom.\n\n", "custom://olliecode/AGENTS.md")).toContain(
+      '<project-agents-md path="custom://olliecode/AGENTS.md">',
+    )
   })
 })
 
