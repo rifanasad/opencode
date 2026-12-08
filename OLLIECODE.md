@@ -153,6 +153,14 @@ A 429 closes that response, rotates the route (fresh Tor isolation credentials
 plus NEWNYM), waits at most the cap, retries on a new TLS connection, and only
 then hands the request to the provider fallback.
 
+The anonymous free pool is a single global bucket. Every probe (direct and Tor,
+eight exits across ARN/DFW/AMS, rotated session/project/client headers and User-
+Agents) returned the same `Retry-After`, so rotating the route cannot reset that
+quota by itself. The fallback is what keeps a session running: the transport
+decodes gzip/deflate/brotli request bodies (the AI SDK compresses large chat
+payloads) and rewrites them for DeepSeek, the relay, or Pollinations. The title
+request stays on opencode.ai.
+
 TLS delta against Bun fetch: the cipher suite list and order match. `node:tls`
 in Bun cannot emit `status_request` (extension 5) or
 `signed_certificate_timestamp` (extension 18), and the extension order differs

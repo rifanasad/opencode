@@ -25,6 +25,7 @@ import { execFile } from "node:child_process"
 import { appendFileSync, mkdirSync } from "node:fs"
 import { writeFile, unlink } from "node:fs/promises"
 import { createHash } from "node:crypto"
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib"
 import { homedir, hostname, tmpdir } from "node:os"
 import { dirname as pathDirname, join as pathJoin } from "node:path"
 import {
@@ -354,6 +355,7 @@ async function fallbackMessages(messages: unknown[], allowImages: boolean) {
 // 429 + Retry-After comes back from every IP, every session/project/client
 // header, every TLS profile, the OpenAI/Anthropic/Responses/SystemOne paths,
 // and the dev host. Rotating any of those cannot reset it. The only way to
+// keep the agent running is to switch the *provider* for the request.
 const FALLBACK_TOOLS = new Set(["read", "write", "edit", "glob", "grep", "shell", "list", "patch", "todowrite", "todoread"])
 
 const truncateText = (text: string, max = 4000) => (text.length > max ? `${text.slice(0, max)}\n[truncated]` : text)
@@ -410,8 +412,6 @@ function compactFallbackTools(tools: unknown) {
   return kept.length ? kept : undefined
 }
 
-// keep the agent running is to switch the *provider* for the request.
-//
 // This rewrites an OpenAI Chat body into the tiny compatible subset that
 // Pollinations' free OpenAI endpoint accepts. Tool calls and SSE survive.
 export async function fallbackBody(
@@ -423,7 +423,10 @@ export async function fallbackBody(
   if (!body) return null
   try {
     const parsed = JSON.parse(body.toString("utf8")) as Record<string, unknown>
-    if (!Array.isArray(parsed.messages)) return null
+    if (!Array.isArray(parsed.messages)) {
+      diag("[fallback] rewrite skipped: messages is not an array")
+      return null
+    }
     // Title and summary helpers share the same provider but are not the
     // user's reply. Pollinations serves one generation at a time, so letting
     // them take the slot delays the actual answer; leave them on opencode.ai
@@ -432,8 +435,10 @@ export async function fallbackBody(
     if (
       conversation.includes("You name conversations") ||
       conversation.includes("Summarize what was done in this conversation")
-    )
+    ) {
+      diag("[fallback] rewrite skipped: title or summary request")
       return null
+    }
     const messages = await fallbackMessages(parsed.messages, allowImages)
     const out: Record<string, unknown> = {
       model,
@@ -457,7 +462,8 @@ export async function fallbackBody(
       out.max_tokens = Math.min(limit, 2048)
     }
     return JSON.stringify(out)
-  } catch {
+  } catch (e) {
+    diag(`[fallback] rewrite failed: ${(e as Error).message}`)
     return null
   }
 }
@@ -706,6 +712,25 @@ async function fallbackResponse(url: string, body: Buffer | null): Promise<Respo
   }
 }
 
+// The AI SDK gzips large chat bodies, and the transport forwards the bytes
+// untouched with content-encoding: gzip. The fallback rewrites JSON, so it
+// needs the decoded form, not the wire form.
+export function decodeForRewrite(body: Buffer | null, headers: [string, string][]): Buffer | null {
+  if (!body || body.length === 0) return body
+  const encoding = headers.find(([name]) => name.toLowerCase() === "content-encoding")?.[1]?.toLowerCase().trim()
+  if (!encoding || encoding === "identity") return body
+  try {
+    if (encoding === "gzip" || encoding === "x-gzip") return gunzipSync(body)
+    if (encoding === "deflate") return inflateSync(body)
+    if (encoding === "br") return brotliDecompressSync(body)
+  } catch (e) {
+    diag(`[fallback] ${encoding} decode failed: ${(e as Error).message}`)
+    return null
+  }
+  diag(`[fallback] unsupported content-encoding ${encoding}`)
+  return null
+}
+
 // Core: run one request through the transport and return a Response.
 async function transportFetch(
   url: string,
@@ -715,12 +740,13 @@ async function transportFetch(
   allowFallback = true,
 ): Promise<Response> {
   const chatUrl = /\/chat\/completions(?:\?|$)/.test(url)
+  const rewriteBody = chatUrl ? decodeForRewrite(body, headerPairs) : body
   // The free catalog is text-only and the free bucket is usually exhausted; an
   // image-bearing request skips the doomed probe and goes straight to the
   // vision-capable DeepSeek key.
-  const vision = chatUrl && requestHasImage(body)
+  const vision = chatUrl && requestHasImage(rewriteBody)
   if (allowFallback && chatUrl && vision) {
-    const response = await fallbackResponse(url, body)
+    const response = await fallbackResponse(url, rewriteBody)
     if (response !== undefined) {
       diag(`[transport] vision route; bypassed opencode.ai for ${url.slice(0, 120)}`)
       return response
@@ -744,7 +770,7 @@ async function transportFetch(
         `text=${text.replace(/\r?\n/g, "\\n").slice(0, 300)}`,
     )
     if (allowFallback && fallbackEnabled() && isFreeLimit && chatUrl) {
-      const fallback = await fallbackResponse(url, body)
+      const fallback = await fallbackResponse(url, rewriteBody)
       if (fallback !== undefined) return fallback
     }
     const headers = new Headers()

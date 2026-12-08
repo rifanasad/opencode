@@ -14,7 +14,8 @@ import {
   type Egress,
   type Http1Response,
 } from "../src/olliecode-transport.js"
-import { wireRequest, fallbackBody, requestHasImage } from "../src/olliecode-impersonate-fetch.js"
+import { wireRequest, fallbackBody, requestHasImage, decodeForRewrite } from "../src/olliecode-impersonate-fetch.js"
+import { gzipSync, deflateSync } from "node:zlib"
 
 const bytes = (input: string) => Buffer.from(input, "utf8")
 
@@ -336,6 +337,42 @@ describe("TLS transport", () => {
         headersTimeoutMs: 3_000,
       }),
     ).rejects.toMatchObject({ code: "tls" })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Compressed request bodies
+
+describe("decodeForRewrite", () => {
+  const json = JSON.stringify({ model: "x", messages: [{ role: "user", content: "hi" }] })
+
+  test("passes an identity body through untouched", () => {
+    const body = bytes(json)
+    expect(decodeForRewrite(body, [["content-encoding", "identity"]])).toEqual(body)
+    expect(decodeForRewrite(body, [])).toEqual(body)
+  })
+
+  test("gunzips a gzipped chat body", () => {
+    const encoded = gzipSync(bytes(json))
+    const decoded = decodeForRewrite(encoded, [["content-encoding", "gzip"]])
+    expect(decoded?.toString("utf8")).toBe(json)
+  })
+
+  test("inflates a deflate body", () => {
+    const encoded = deflateSync(bytes(json))
+    const decoded = decodeForRewrite(encoded, [["content-encoding", "deflate"]])
+    expect(decoded?.toString("utf8")).toBe(json)
+  })
+
+  test("returns null for a body that does not match its encoding", () => {
+    expect(decodeForRewrite(bytes(json), [["content-encoding", "gzip"]])).toBeNull()
+    expect(decodeForRewrite(bytes(json), [["content-encoding", "br"]])).toBeNull()
+    expect(decodeForRewrite(bytes(json), [["content-encoding", "zstd"]])).toBeNull()
+  })
+
+  test("keeps the body when it is empty", () => {
+    expect(decodeForRewrite(Buffer.alloc(0), [["content-encoding", "gzip"]])).toEqual(Buffer.alloc(0))
+    expect(decodeForRewrite(null, [["content-encoding", "gzip"]])).toBeNull()
   })
 })
 
