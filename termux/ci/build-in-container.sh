@@ -32,10 +32,12 @@ apt install -y git python curl dpkg tar
 VERSIONS=/workspace/termux/versions.json
 BUN_VERSION="$(python3 -c "import json;print(json.load(open('$VERSIONS'))['bunTermux']['version'])")"
 echo "→ installing bun-termux $BUN_VERSION"
-curl -fsSL --retry 3 -o /tmp/bun.deb \
+# Termux has no writable /tmp; mktemp honours TMPDIR.
+BUN_DEB="$(mktemp)"
+curl -fsSL --retry 3 -o "$BUN_DEB" \
   "https://github.com/bd-loser/bun-termux/releases/download/v${BUN_VERSION}/bun_${BUN_VERSION}_aarch64.deb"
-dpkg -i /tmp/bun.deb
-rm -f /tmp/bun.deb
+dpkg -i "$BUN_DEB"
+rm -f "$BUN_DEB"
 bun --version
 
 BUILD="$HOME/opencode"
@@ -89,8 +91,9 @@ test -x "$BIN" || chmod +x "$BIN"
 
 echo "=== smoke test ==="
 "$BIN" --version
-XDG_CONFIG_HOME="$(mktemp -d)" "$BIN" olliecode show --json > /tmp/olliecode.json
-head -c 300 /tmp/olliecode.json
+SHOW_JSON="$(mktemp)"
+XDG_CONFIG_HOME="$(mktemp -d)" "$BIN" olliecode show --json > "$SHOW_JSON"
+head -c 300 "$SHOW_JSON"
 echo
 
 # Prove the artifact is Bionic, not a glibc binary that happens to be aarch64.
