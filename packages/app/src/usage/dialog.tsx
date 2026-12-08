@@ -19,8 +19,10 @@ import {
 } from "solid-js"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
-import { useData } from "@/runtime/server/current"
+import { useData, useServer } from "@/runtime/server/current"
+import { authTokenFromCredentials } from "@/runtime/server/api"
 import { useUsageFormat } from "./format"
+import { createStore } from "solid-js/store"
 import {
   type BudgetLabel,
   type BudgetNote,
@@ -433,6 +435,74 @@ export function UsageDialogContent(props: {
 
 function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
   const language = useLanguage()
+  const server = useServer()
+  const [resetState, setResetState] = createStore({ running: false, done: false, failed: false, error: "" })
+
+  const resetLimits = async () => {
+    setResetState({ running: true, done: false, failed: false, error: "" })
+
+    try {
+      // A plugin-contributed server re-resolves its endpoint through the
+      // plugin and carries no http base here, so there is no loopback reset
+      // endpoint to call.
+      const conn = server.conn
+
+      if (!("http" in conn) || !conn.http?.url) throw new Error("this server has no local reset endpoint")
+      // mode=fresh is the full ritual in olliecode-reset.ts: rotate the wire
+      // fingerprint, deep-wipe local state, rotate the egress identity. It
+      // works in-process on every platform and hands off to the desktop
+      // launcher when this build ships one.
+      const url = new URL("/_olliecode/reset-limits?mode=fresh&preserve=0", conn.http.url)
+
+      const base = { "content-type": "application/json" }
+
+      const headers = conn.http.password
+        ? { ...base, authorization: `Basic ${authTokenFromCredentials({ password: conn.http.password })}` }
+        : base
+
+      const response = await fetch(url, { method: "POST", headers })
+
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`
+
+        try {
+          // SAFETY: the reset handler returns { error?: string } on failure.
+          const body = (await response.json()) as { error?: string }
+
+          if (body?.error) message = body.error
+        } catch {
+          // Non-JSON bodies keep the status as the only signal.
+        }
+
+        throw new Error(message)
+      }
+
+      setResetState({ running: false, done: true, failed: false, error: "" })
+      // The desktop launcher closes this process; elsewhere the counters are
+      // gone and a reload shows the fresh state.
+      setTimeout(() => {
+        if (typeof window !== "undefined") window.location.reload()
+      }, 1500)
+    } catch (cause) {
+      setResetState({
+        running: false,
+        done: false,
+        failed: true,
+        error: cause instanceof Error ? cause.message : "reset failed",
+      })
+      // Clear the failed state after a dwell so a retry is one click away.
+      setTimeout(() => setResetState({ running: false, done: false, failed: false, error: "" }), 6000)
+    }
+  }
+
+  const resetLabel = () =>
+    resetState.running
+      ? "Resetting…"
+      : resetState.done
+        ? "Reset ✓"
+        : resetState.failed
+          ? "Reset failed, retry"
+          : "Reset limits"
 
   return (
     <Dialog fit>
@@ -443,9 +513,18 @@ function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
         <DialogBody>
           <div class="flex flex-col gap-4">{props.children}</div>
         </DialogBody>
-        <Show when={props.footer}>
-          <DialogFooter>{props.footer}</DialogFooter>
-        </Show>
+        <DialogFooter>
+          <Show when={props.footer}>{props.footer}</Show>
+          <Button
+            variant="ghost"
+            class="text-v2-text-text-muted!"
+            onClick={resetLimits}
+            disabled={resetState.running}
+            title={resetState.error || undefined}
+          >
+            {resetLabel()}
+          </Button>
+        </DialogFooter>
       </div>
     </Dialog>
   )

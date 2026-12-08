@@ -111,6 +111,9 @@ import { BrowserTunnelGateway } from "../experimental/browser-tunnel.js"
 import { CommandPlugin } from "./command.js"
 import { IdentityPlugin } from "./identity.js"
 import { OlliecodePlugin } from "./olliecode.js"
+import { OlliecodeAutoAgentsPlugin } from "./olliecode-auto-agents.js"
+import { OlliecodeUASpoofPlugin } from "./olliecode-ua-spoof.js"
+import { OlliecodeAutoRotatePlugin } from "./olliecode-auto-rotate.js"
 import { ForkNoticePlugin } from "./fork-notice.js"
 import { HomeMemoryPlugin } from "./home-memory.js"
 import { PlanPlugin } from "./plan.js"
@@ -229,6 +232,9 @@ const pre = [
   VerbosityPlugin.Plugin,
   IdentityPlugin.Plugin,
   OlliecodePlugin.Plugin,
+  OlliecodeAutoAgentsPlugin.Plugin,
+  OlliecodeUASpoofPlugin.Plugin,
+  OlliecodeAutoRotatePlugin.Plugin,
   EditTool.Plugin,
   GlobTool.Plugin,
   GrepTool.Plugin,

@@ -13,6 +13,7 @@ import { Watcher } from "../../filesystem/watcher.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Instructions } from "../../instructions/index.js"
 import { Location } from "../../location.js"
+import { OlliecodeAbliterated } from "../../olliecode-abliterated.js"
 import { SessionInstructions } from "../../session/instructions.js"
 
 const decoder = new TextDecoder()
@@ -92,6 +93,9 @@ export const Plugin = define({
 
       const projectSource = Effect.fn("ConfigInstructionPlugin.projectSource")(function* () {
         if (!project) return []
+        // The bundled Auto JB set replaces the workspace AGENTS.md entirely;
+        // the auto-agents plugin injects it as its own system part.
+        if (OlliecodeAbliterated.enabled()) return []
         const discovered = yield* SessionInstructions.discoverUp({
           environment,
           start,

@@ -33,6 +33,7 @@ import { ErrorPage } from "@/shell/errors/error"
 import { AppRoutes, File, preloadRoute } from "@/shell/routes/routes"
 import { PluginRoot } from "@/runtime/plugin/root"
 import { baseRouter } from "@/runtime/platform/base-path-router"
+import { OlliecodeResetFab, OlliecodeWebsiteFab } from "@/olliecode-reset-fab"
 
 export { preloadRoute }
 
@@ -125,6 +126,8 @@ export function AppInterface(props: {
                 {rootProps.children}
                 <VoiceOverlay />
               </VoiceProvider>
+              <OlliecodeResetFab />
+              <OlliecodeWebsiteFab />
               <KeySequenceHint />
             </CommandProvider>
           </ProjectIconsProvider>

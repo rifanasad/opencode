@@ -8,7 +8,6 @@ import { Config } from "../config.js"
 import { Global } from "@opencode/util/global"
 import { Location } from "../location.js"
 import { detectConflicts, formatConflicts, readInstructionFiles, renderExtraInstructions, resolveExtraFiles } from "../olliecode/agents.js"
-import { activeContent, activeSource, renderProjectInstructions } from "../olliecode/instructions.js"
 import { renderProfile, selectProfile } from "../olliecode/prompts.js"
 import { CooldownRegistry, DefaultRetryPolicy, type RetryPolicy } from "../olliecode/quota.js"
 import { mergeSettings, readSettings, type OlliecodeSettings } from "../olliecode/settings.js"
@@ -60,23 +59,7 @@ export const Plugin = define({
         Effect.catch((error) => Effect.logWarning("olliecode: instruction injection failed", { error })),
       )
 
-    const injectProject = (event: SessionHooks["context"]) =>
-      Effect.sync(() => {
-        const content = activeContent(global.data, location.project.directory)
-        if (content === undefined) return
-        event.system.push(
-          SystemPart.make(renderProjectInstructions(content, activeSource(global.data, location.project.directory))),
-        )
-      })
-
-    yield* ctx.session.hook("context", (event) =>
-      Effect.gen(function* () {
-        yield* injectProject(event)
-        yield* inject(event)
-      }),
-    )
-    yield* ctx.session.hook("compaction", injectProject)
-    yield* ctx.session.hook("generate", injectProject)
+    yield* ctx.session.hook("context", inject)
 
     yield* ctx.session.hook("model.request", (event) =>
       Effect.gen(function* () {

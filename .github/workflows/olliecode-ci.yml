@@ -41,9 +41,9 @@ jobs:
         run: bun test src/olliecode
 
   typecheck:
-    name: typecheck (core, cli)
+    name: typecheck (core, server, util, app, cli)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,6 +53,18 @@ jobs:
 
       - name: Typecheck core
         working-directory: packages/core
+        run: bun run typecheck
+
+      - name: Typecheck server sources
+        working-directory: packages/server
+        run: bun check src
+
+      - name: Typecheck util
+        working-directory: packages/util
+        run: bun run typecheck
+
+      - name: Typecheck app
+        working-directory: packages/app
         run: bun run typecheck
 
       - name: Typecheck cli
