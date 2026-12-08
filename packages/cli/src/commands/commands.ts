@@ -240,6 +240,32 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         Spec.make("env", {
           description: "Print proxy environment variables for the stored settings",
         }),
+        Spec.make("instructions", {
+          description: "Show or change the project instruction override (fresh AGENTS.md or custom text)",
+          params: {
+            enable: Flag.Boolean("enable").pipe(Flag.withDescription("Enable the override"), Flag.withDefault(false)),
+            disable: Flag.Boolean("disable").pipe(Flag.withDescription("Disable the override"), Flag.withDefault(false)),
+            mode: Flag.Literals("mode", ["workspace", "custom"]).pipe(
+              Flag.withDescription("Use the workspace AGENTS.md or custom content"),
+              Flag.optional,
+            ),
+            file: Flag.String("file").pipe(
+              Flag.withDescription("Read custom instruction content from this file"),
+              Flag.optional,
+            ),
+            text: Flag.String("text").pipe(Flag.withDescription("Set custom instruction content inline"), Flag.optional),
+            preset: Flag.String("preset").pipe(Flag.withDescription("Activate a saved preset by id"), Flag.optional),
+            "save-preset": Flag.String("save-preset").pipe(
+              Flag.withDescription("Save the current custom content under this name"),
+              Flag.optional,
+            ),
+            reset: Flag.Boolean("reset").pipe(
+              Flag.withDescription("Clear custom content and return to the workspace AGENTS.md"),
+              Flag.withDefault(false),
+            ),
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Print JSON"), Flag.withDefault(false)),
+          },
+        }),
       ],
     }),
     Spec.make("auth", {

@@ -64,6 +64,29 @@ order. A profile is never injected when it is disabled or does not match.
 Paths support `~` and are relative to the project directory otherwise. Duplicate
 headings and paragraphs across those files are reported as warnings.
 
+### Fresh project instructions
+
+The reference OllieCode fork re-injects the active project instructions on every
+model request so a compaction summary cannot drop them. This fork implements the
+same mechanism as an opt-in switch:
+
+```sh
+opencode olliecode instructions --enable                 # re-read workspace AGENTS.md
+opencode olliecode instructions --enable --file my.md    # use custom text
+opencode olliecode instructions --mode workspace         # switch back
+opencode olliecode instructions --disable
+opencode olliecode instructions --json
+```
+
+The state lives in `<data-dir>/olliecode-instructions.json`. When enabled, the
+plugin appends a `<project-instructions>` system part on `context`, `compaction`
+and `generate` requests. The workspace file is read fresh each time; custom
+content is stored in the state file and can be saved as named presets.
+
+This fork does **not** bundle the reference's `abliterated-AGENTS.md` text. That
+text is a jailbreak prompt; shipping it would turn the toggle into a safety
+bypass. The mechanism is generic and takes user-authored content.
+
 ### Quota and retries
 
 The retry policy honours `Retry-After` and reset headers, caps provider-requested

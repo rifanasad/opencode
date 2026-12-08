@@ -81,6 +81,7 @@ const Handlers = Runtime.handlers(Commands, {
     identity: () => import("./commands/handlers/olliecode/identity"),
     proxy: () => import("./commands/handlers/olliecode/proxy"),
     env: () => import("./commands/handlers/olliecode/env"),
+    instructions: () => import("./commands/handlers/olliecode/instructions"),
   },
   mcp: {
     list: () => import("./commands/handlers/mcp/list"),
