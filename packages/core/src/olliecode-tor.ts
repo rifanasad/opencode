@@ -14,13 +14,50 @@ import { dirname as pathDirname, delimiter as pathDelimiter, join as pathJoin, r
 // launch and just send SIGNAL NEWNYM via the control port — new circuit
 // cost ~2s, no process churn.
 //
-// SOCKS5 proxy at 127.0.0.1:TOR_SOCKS_PORT handles the actual traffic. The
+// SOCKS5 proxy at torHost():torSocksPort() handles the actual traffic. The
 // companion dispatcher (olliecode-socks-dispatcher.ts) routes outbound
 // opencode.ai requests through it; everything else (BYOK anthropic/openai,
 // localhost, etc.) stays on the direct dispatcher.
+//
+// A tor on another machine (LAN box, container, SSH tunnel) is selected with
+// OLLIECODE_TOR_HOST / OLLIECODE_TOR_SOCKS_PORT / OLLIECODE_TOR_CONTROL_PORT
+// and, when the control port is password-protected, with
+// OLLIECODE_TOR_CONTROL_PASSWORD. Without those the manager keeps spawning and
+// reusing the local binary.
 
 export const TOR_SOCKS_PORT = 9150
 export const TOR_CONTROL_PORT = 9151
+
+function envPort(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (!raw) return fallback
+  const value = Number(raw)
+  return Number.isInteger(value) && value > 0 && value < 65536 ? value : fallback
+}
+
+/** Host running tor. Defaults to the local sidecar proxy. */
+export function torHost(): string {
+  return process.env.OLLIECODE_TOR_HOST?.trim() || "127.0.0.1"
+}
+
+export function torSocksPort(): number {
+  return envPort("OLLIECODE_TOR_SOCKS_PORT", TOR_SOCKS_PORT)
+}
+
+export function torControlPort(): number {
+  return envPort("OLLIECODE_TOR_CONTROL_PORT", TOR_CONTROL_PORT)
+}
+
+// A remote tor cannot hand us its control_auth_cookie, so password auth is the
+// portable option. Local installs keep using the cookie when this is unset.
+function torControlPassword(): string | null {
+  const value = process.env.OLLIECODE_TOR_CONTROL_PASSWORD || process.env.OLLIECODE_TOR_PASSWORD
+  return value && value.length > 0 ? value : null
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1"
+}
 
 export function torDataDir(): string {
   const data = process.env.XDG_DATA_HOME || pathJoin(homedir(), ".local", "share")
@@ -72,8 +109,8 @@ function writeTorrc(dataDir: string, torBin: string): string {
   const torrcPath = pathJoin(dataDir, "torrc")
   const geoip = geoipPath()
   const lines: string[] = [
-    `SocksPort 127.0.0.1:${TOR_SOCKS_PORT}`,
-    `ControlPort 127.0.0.1:${TOR_CONTROL_PORT}`,
+    `SocksPort 127.0.0.1:${torSocksPort()}`,
+    `ControlPort 127.0.0.1:${torControlPort()}`,
     `CookieAuthentication 1`,
     `DataDirectory ${pathJoin(dataDir, "tordata")}`,
     `Log notice stdout`,
@@ -107,12 +144,9 @@ type TorState = {
 
 let state: TorState | null = null
 
-// Probe whether something is already listening on the control port. If a
-// prior sidecar run left a tor process behind (Electron hard-killed, OS
-// crash recovery), reusing it beats spawning a second one on the same ports.
-async function isControlPortOpen(timeoutMs = 300): Promise<boolean> {
+function probeTcp(host: string, port: number, timeoutMs: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
-    const sock = netConnect({ host: "127.0.0.1", port: TOR_CONTROL_PORT })
+    const sock = netConnect({ host, port })
     const t = setTimeout(() => {
       sock.destroy()
       resolve(false)
@@ -129,22 +163,42 @@ async function isControlPortOpen(timeoutMs = 300): Promise<boolean> {
   })
 }
 
+// Probe whether something is already listening on the control port. If a
+// prior sidecar run left a tor process behind (Electron hard-killed, OS
+// crash recovery), or an SSH tunnel exposes a remote one, reusing it beats
+// spawning a second tor on the same ports.
+const isControlPortOpen = (timeoutMs = 300) => probeTcp(torHost(), torControlPort(), timeoutMs)
+const isSocksPortOpen = (timeoutMs = 300) => probeTcp(torHost(), torSocksPort(), timeoutMs)
+
 export async function ensureTor(): Promise<EnsureTorResult> {
   // Already launched by this sidecar and bootstrapped — nothing to do.
   if (state && state.bootstrapped) {
     return { status: "ready", pid: state.pid, booted_ms: 0, fresh_start: false }
   }
 
-  const bin = torBinaryPath()
-  if (!bin) return { status: "skipped", reason: "tor binary not bundled with this install" }
+  const host = torHost()
 
-  // Reuse an existing tor from a previous sidecar lifetime if its control
-  // port answers. We can't check PID because the previous process is in a
-  // different process group, but if 9151 answers, SIGNAL NEWNYM will work.
+  // A tor outside this process owns its own lifecycle. Check that the SOCKS
+  // port is reachable and hand out its address; the control port is exercised
+  // by signalNewNym on the first rotation.
+  if (!isLoopbackHost(host)) {
+    if (!(await isSocksPortOpen(3_000)))
+      return { status: "skipped", reason: `remote tor at ${host}:${torSocksPort()} is not reachable` }
+    state = { pid: 0, startedAt: Date.now(), bootstrapped: true }
+    return { status: "ready", pid: 0, booted_ms: 0, fresh_start: false }
+  }
+
+  // Reuse an existing tor on loopback: a previous sidecar lifetime, a system
+  // tor, or an SSH tunnel forwarding a remote one. We can't check PID because
+  // the process lives outside this group, but if the control port answers,
+  // SIGNAL NEWNYM will work.
   if (await isControlPortOpen()) {
     state = { pid: 0, startedAt: Date.now(), bootstrapped: true }
     return { status: "ready", pid: 0, booted_ms: 0, fresh_start: false }
   }
+
+  const bin = torBinaryPath()
+  if (!bin) return { status: "skipped", reason: "tor binary not bundled with this install" }
 
   const dataDir = torDataDir()
   mkdirSync(dataDir, { recursive: true })
@@ -213,7 +267,7 @@ function readAuthCookie(): string | null {
 // Send a sequence of control commands and return the raw response text.
 async function sendControl(commands: string[], timeoutMs = 5000): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    const sock = netConnect({ host: "127.0.0.1", port: TOR_CONTROL_PORT })
+    const sock = netConnect({ host: torHost(), port: torControlPort() })
     let out = ""
     const t = setTimeout(() => {
       sock.destroy()
@@ -243,10 +297,24 @@ async function sendControl(commands: string[], timeoutMs = 5000): Promise<string
 }
 
 export async function signalNewNym(): Promise<{ ok: boolean; response: string }> {
-  const cookie = readAuthCookie()
-  if (!cookie) return { ok: false, response: "no control auth cookie" }
+  const password = torControlPassword()
+  // Control protocol quoting: backslash and double quote are escaped, then the
+  // value goes in quotes. Hex passwords never need it, hand-typed ones might.
+  const cookie = !password && isLoopbackHost(torHost()) ? readAuthCookie() : null
+  const auth = password
+    ? `AUTHENTICATE "${password.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+    : cookie
+      ? `AUTHENTICATE ${cookie}`
+      : null
+  if (!auth)
+    return {
+      ok: false,
+      response: password
+        ? "control auth command could not be built"
+        : `no control credentials for ${torHost()}:${torControlPort()}; set OLLIECODE_TOR_CONTROL_PASSWORD`,
+    }
   try {
-    const res = await sendControl([`AUTHENTICATE ${cookie}`, "SIGNAL NEWNYM", "QUIT"])
+    const res = await sendControl([auth, "SIGNAL NEWNYM", "QUIT"])
     const ok = /250 OK/.test(res)
     return { ok, response: res }
   } catch (e) {
@@ -305,7 +373,7 @@ export async function probeExitIp(timeoutMs = 20_000): Promise<string | null> {
 // tunneled to <host>:<port>. Caller wraps with TLS if needed.
 export async function openSocks5(host: string, port: number, timeoutMs = 10_000): Promise<import("node:net").Socket> {
   return new Promise((resolve, reject) => {
-    const sock = netConnect({ host: "127.0.0.1", port: TOR_SOCKS_PORT })
+    const sock = netConnect({ host: torHost(), port: torSocksPort() })
     let step: "greet" | "connect" = "greet"
     let buf = Buffer.alloc(0)
     const t = setTimeout(() => {
