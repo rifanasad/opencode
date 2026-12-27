@@ -25,6 +25,10 @@ sha256sum "$HOME/.local/bin/opencode"
 
 The rolling release also publishes `latest.json` (version, asset, SHA-256, commit) and `BUILDINFO.json`.
 
+## Sessions database
+
+Termux builds use channel `stable`, so every release reads and writes `$XDG_DATA_HOME/opencode/opencode-stable.db` (default `~/.local/share/opencode/opencode-stable.db`). Updating the binary via `/update` or re-running the install command keeps the same database and all existing sessions. Do not leave `OPENCODE_DB` pointing at another channel database unless you intentionally want a separate session store; `opencode session export` and `opencode session import` can move a session between database files.
+
 ## Updating
 
 Use the built-in `/update` command in the TUI. It reads `latest.json` from this fork's `termux-latest` release, downloads `opencode-android-arm64`, verifies its SHA-256, and atomically replaces the running binary. You can also re-run the install command above.

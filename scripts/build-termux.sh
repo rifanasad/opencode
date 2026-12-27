@@ -57,7 +57,7 @@ version=${OPENCODE_VERSION:-$package_version}
 if [ -n "${OPENCODE_TERMUX_BUILD:-}" ]; then
     version="${package_version}-termux.${OPENCODE_TERMUX_BUILD}"
 fi
-channel=${OPENCODE_CHANNEL:-latest}
+channel=${OPENCODE_CHANNEL:-stable}
 echo "== Building opencode android-arm64 (version $version, channel $channel)"
 (
     cd packages/cli

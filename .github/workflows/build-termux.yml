@@ -69,7 +69,9 @@ jobs:
       - name: Build Termux binary
         env:
           OPENCODE_TERMUX_BUILD: ${{ github.run_number }}
-          OPENCODE_CHANNEL: latest
+          # Keep every Termux build on the stable database (opencode-stable.db)
+          # so /update preserves access to existing sessions.
+          OPENCODE_CHANNEL: stable
         run: bash scripts/build-termux.sh
 
       - name: Upload artifact

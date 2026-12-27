@@ -77,6 +77,8 @@ jobs:
           grep -q 'termux fork: accept objectives of any length' packages/core/src/plugin/goal.ts
           ! grep -q 'MAX_OBJECTIVE' packages/core/src/plugin/goal.ts
           grep -q 'or click to move running work to the background' packages/tui/src/routes/session/index.tsx
+          grep -q 'OPENCODE_CHANNEL: stable' .github/workflows/build-termux.yml
+          grep -q 'channel=${OPENCODE_CHANNEL:-stable}' scripts/build-termux.sh
           echo "Custom mechanisms preserved."
 
       - name: Push termux
