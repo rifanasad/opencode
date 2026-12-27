@@ -153,6 +153,9 @@ const nodes = LayerNode.group([
   SessionExecution.node,
   LocationServiceMap.node,
   SessionStore.node,
+  FSUtil.node,
+  Global.node,
+  SubagentJob.node,
 ])
 const replacements = [
   SessionExecution.node.replace(executionNode),
