@@ -2266,6 +2266,7 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
   const renderer = useRenderer()
   const keymap = Keymap.use()
   const shortcut = Keymap.useShortcut("session.background")
+  const [hovered, setHovered] = createSignal(false)
   const running = createMemo(() => {
     if (!shortcut()) return
     const current = props.messages.findLast(
@@ -2288,10 +2289,17 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
   return (
     <Show when={visible() && shortcut()}>
       {(value) => (
-        <box marginTop={1} paddingLeft={3} flexShrink={0}>
+        <box
+          marginTop={1}
+          paddingLeft={3}
+          flexShrink={0}
+          onMouseOver={() => setHovered(true)}
+          onMouseOut={() => setHovered(false)}
+        >
           <text
             alignSelf="flex-start"
-            fg={theme.text.muted}
+            fg={hovered() ? theme.text.base : theme.text.muted}
+            attributes={hovered() ? TextAttributes.UNDERLINE : 0}
             onMouseUp={(event) => {
               if (event.button !== 0 || !plainClick(renderer, event)) return
               const anchor = renderer.getSelection()?.anchor
@@ -2300,7 +2308,8 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
               keymap.dispatch("session.background")
             }}
           >
-            Press <span style={{ fg: theme.text.base }}>{value()}</span> to move running work to the background
+            Press <span style={{ fg: theme.text.base }}>{value()}</span> or click to move running work to the
+            background
           </text>
         </box>
       )}

@@ -39,8 +39,8 @@ jobs:
         run: bun test --timeout 30000 test/updater-install.test.ts
         working-directory: packages/cli
 
-      - name: TUI Auto JB tests
-        run: bun test --timeout 30000 test/feature-plugins/auto-jb.test.ts
+      - name: TUI Auto JB and background hint tests
+        run: bun test --timeout 30000 test/feature-plugins/auto-jb.test.ts test/session-background-hint.test.tsx
         working-directory: packages/tui
 
   build:

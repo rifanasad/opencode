@@ -75,6 +75,7 @@ jobs:
           grep -q 'termux' packages/cli/src/services/updater.ts
           grep -q 'termux fork: accept objectives of any length' packages/core/src/plugin/goal.ts
           ! grep -q 'MAX_OBJECTIVE' packages/core/src/plugin/goal.ts
+          grep -q 'or click to move running work to the background' packages/tui/src/routes/session/index.tsx
           echo "Custom mechanisms preserved."
 
       - name: Push termux

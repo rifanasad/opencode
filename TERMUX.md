@@ -34,6 +34,8 @@ Use the built-in `/update` command in the TUI. It reads `latest.json` from this 
 - **Auto JB** — shared state in `$OPENCODE_CONFIG_DIR/arcode-auto-jb.json` (or `$XDG_CONFIG_HOME/opencode/arcode-auto-jb.json`), an improved TUI dialog with presets and editor, footer status pills, keymap action, and `/autojb` slash command (aliases: `/jailbreak`, `/bypass`).
 - **DeepWork** — built-in `deepwork` skill and `/deepwork` command. Runs use adaptive stages and a single project-scoped `.deepwork/runs/<RUN_ID>/PROGRESS.md` file for resumable progress.
 - **Fork updater** — Android builds update from this repository's rolling `termux-latest` release instead of upstream's release endpoint.
+- **Unlimited `/goal` input** — the objective text has no 4,000-character cap.
+- **Clickable background hint** — while a shell tool is running, click the `Press ctrl+b or click…` hint (or press `ctrl+b`) to move it to the background.
 
 ## How updates flow
 
