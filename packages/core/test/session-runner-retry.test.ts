@@ -91,6 +91,22 @@ describe("SessionRunnerRetry.policy", () => {
     }),
   )
 
+  it.effect("lets maxRetries raise the general and timeout retry caps", () =>
+    Effect.gen(function* () {
+      const general = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      const generalResults: boolean[] = []
+      for (let i = 0; i < 13; i++)
+        generalResults.push((yield* general({ ...input(internal), maxRetries: 12 })).retry)
+      expect(generalResults).toEqual([...Array(12).fill(true), false])
+
+      const timeoutPolicy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      const timeoutResults: boolean[] = []
+      for (let i = 0; i < 5; i++)
+        timeoutResults.push((yield* timeoutPolicy({ ...input(timeout), maxRetries: 4 })).retry)
+      expect(timeoutResults).toEqual([...Array(4).fill(true), false])
+    }),
+  )
+
   it.effect("keeps a refused connection on the general allowance", () =>
     Effect.gen(function* () {
       expect(ModelRetry.isUnreachable(refused)).toBe(false)

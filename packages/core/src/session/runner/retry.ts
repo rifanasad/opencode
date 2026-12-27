@@ -19,6 +19,7 @@ interface Input {
   readonly model: Model.Ref
   readonly hook: (event: PluginHooks.Domains["session"]["retry"]) => Effect.Effect<void>
   readonly retry: boolean
+  readonly maxRetries?: number
 }
 
 export interface Decision {
@@ -32,7 +33,7 @@ export const policy = (sessionID: SessionSchema.ID) =>
     const decide = yield* ModelRetry.policy
     return (input: Input) =>
       Effect.gen(function* () {
-        const next = yield* decide(input)
+        const next = yield* decide({ cause: input.cause, retry: input.retry, maxRetries: input.maxRetries })
         if (!next) return { retry: false as const }
         const event: PluginHooks.Domains["session"]["retry"] = {
           sessionID,

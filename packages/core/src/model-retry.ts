@@ -6,7 +6,11 @@ import { Clock, Duration, Effect, Pull, Schedule } from "effect"
 interface Input {
   readonly cause: AIError
   readonly retry: boolean
+  /** Overrides the built-in retry count caps when set by the request. */
+  readonly maxRetries?: number
 }
+
+const DEFAULT_MAX_RETRIES = 10
 
 /** Bound provider-requested delays so a hostile or buggy retry-after cannot stall a call for hours. */
 const RETRY_AFTER_MAX = Duration.toMillis("15 minutes")
@@ -19,13 +23,10 @@ const retryAfter = (input: Input) => {
   return undefined
 }
 
-// Exponential from 2s capped at 10s per gap, for 10 retries: 2, 4, 8, then 10 × 7, about 84s of
-// waiting when every attempt fails (67–101s with jitter). `min` takes the faster schedule, so the
-// cap applies per gap; `max` with `recurs` bounds the count.
-const schedule = Schedule.max([
-  Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("10 seconds")]),
-  Schedule.recurs(10),
-]).pipe(
+// Exponential from 2s capped at 10s per gap. By default the policy allows 10 retries, about 84s of
+// waiting when every attempt fails (67–101s with jitter); a request's `maxRetries` can raise the cap.
+// `min` takes the faster schedule, so the cap applies per gap.
+const schedule = Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("10 seconds")]).pipe(
   Schedule.jittered,
   Schedule.setInputType<Input>(),
   Schedule.modifyDelay(({ input, duration: delay }) => {
@@ -76,23 +77,32 @@ export const policy = Effect.gen(function* () {
   const step = yield* Schedule.toStep(schedule)
   const unreachable = yield* Schedule.toStep(unreachableSchedule)
   let attempt = 1
+  let generalRetries = 0
   let timeouts = 0
   return (input: Input) =>
     Effect.gen(function* () {
       if (isCertificateFailure(input.cause.reason)) return undefined
-      const now = yield* Clock.currentTimeMillis
+      const maxRetries =
+        input.maxRetries !== undefined && Number.isFinite(input.maxRetries) && input.maxRetries >= 0
+          ? Math.floor(input.maxRetries)
+          : undefined
+      if (maxRetries !== undefined && attempt - 1 >= maxRetries) return undefined
       // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
-      const next = yield* (input.retry && isUnreachable(input.cause) ? unreachable : step)(now, input).pipe(
+      const useUnreachable = maxRetries === undefined && input.retry && isUnreachable(input.cause)
+      if (maxRetries === undefined && !useUnreachable && generalRetries >= DEFAULT_MAX_RETRIES) return undefined
+      const now = yield* Clock.currentTimeMillis
+      const next = yield* (useUnreachable ? unreachable : step)(now, input).pipe(
         Pull.catchDone(() => Effect.succeed(undefined)),
       )
       if (!next) return undefined
+      if (!useUnreachable) generalRetries++
       const [, duration] = next
       attempt++
       if (input.cause.reason._tag === "Timeout") timeouts++
       return {
         attempt,
         delay: Math.ceil(Duration.toMillis(duration)),
-        retry: input.retry && timeouts <= MAX_TIMEOUT_RETRIES,
+        retry: input.retry && (maxRetries !== undefined || timeouts <= MAX_TIMEOUT_RETRIES),
       }
     })
 })

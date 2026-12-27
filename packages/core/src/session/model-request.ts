@@ -76,6 +76,10 @@ export const WINDOW_HEADROOM = 0.01
 // Never ask for less; only reachable with automatic compaction off, since it keeps the window from filling this far.
 const OUTPUT_TOKEN_MIN = 1_024
 
+// Legacy transport option hooks set beside provider options: it caps retries and must not reach the request body.
+const parseMaxRetries = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined
+
 export type InteractionError = Permission.DeclinedError | Permission.CancelledError | QuestionTool.CancelledError
 /** Tool failures and interactions that stop the step or require a new Location. */
 export type ExecuteError = Tool.Error | InteractionError
@@ -86,6 +90,8 @@ export interface Prepared<Event = SessionRequest> {
   readonly options: StreamOptions
   /** Provide around the call: the WebSocket pool and this request's plugin taps, when it uses WebSocket. */
   readonly context?: Context.Context<never>
+  /** Retry cap from the request's `maxRetries` option, when a hook set one. */
+  readonly maxRetries?: number
   readonly retry: (event: PluginHooks.Domains["session"]["retry"]) => Effect.Effect<void>
   /** Runs a tool call against the tools this request advertised. */
   readonly executeTool: (
@@ -541,7 +547,10 @@ export const layer = Layer.effect(
       const generation = Object.fromEntries(
         entries.filter(([k]) => Object.hasOwn(GenerationOptions.fields, k)),
       ) as GenerationOptionsFields
-      const native = Object.fromEntries(entries.filter(([k]) => !Object.hasOwn(GenerationOptions.fields, k)))
+      const maxRetries = parseMaxRetries(shaped.options.maxRetries)
+      const native = Object.fromEntries(
+        entries.filter(([k]) => k !== "maxRetries" && !Object.hasOwn(GenerationOptions.fields, k)),
+      )
       const affinity = SessionAffinity.get(session)
       const base = ai.request({
         model: model.model,
@@ -607,6 +616,7 @@ export const layer = Layer.effect(
       return {
         event: system === shaped.system ? shaped : { ...shaped, system },
         request: prepared.request,
+        ...(maxRetries === undefined ? {} : { maxRetries }),
         options: {
           ...prepared.options,
           ...(interceptor

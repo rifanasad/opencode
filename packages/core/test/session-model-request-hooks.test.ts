@@ -258,6 +258,29 @@ describe("SessionModelRequest HTTP hooks", () => {
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
+  it.effect("uses maxRetries as the retry cap without sending it as a provider option", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          event.options.maxRetries = 1_000_000
+          event.options.providerFlag = "kept"
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const prepared = yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        model,
+        system: [],
+        messages: [],
+      })
+
+      expect(prepared.maxRetries).toBe(1_000_000)
+      expect(prepared.request.native).toEqual({ providerFlag: "kept" })
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
   const signed = (signature: string) => ({ test: { signature } })
   const transcript = [
     Message.assistant([ReasoningPart.make("Think", { native: signed("stored") }), TextPart.make("Answer")]),

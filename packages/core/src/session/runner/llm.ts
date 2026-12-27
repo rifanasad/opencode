@@ -391,6 +391,7 @@ const layer = Layer.effect(
               request: prepared.request,
               options: prepared.options,
               context: prepared.context,
+              maxRetries: prepared.maxRetries,
               retry: prepared.retry,
               executeTool: prepared.executeTool,
             })),
@@ -423,6 +424,7 @@ const layer = Layer.effect(
                 model: loaded.model.ref,
                 hook: prepared.retry,
                 retry: proposed,
+                maxRetries: prepared.maxRetries,
               }),
             recoverContinuation,
             recoverOverflow: Effect.suspend(() =>

@@ -20,7 +20,7 @@ export interface SessionPrompt {
   delivery: SessionInbox.Delivery
 }
 
-/** Request overrides. Typed keys are generation settings; any other key is a provider option. */
+/** Request overrides. Typed keys are generation settings, `maxRetries` caps session retries, and any other key is a provider option. */
 export type SessionRequestOptions = Types.DeepMutable<GenerationOptionsFields> & Record<string, unknown>
 
 /** A request message. `metadata` is the stored Session message's metadata, for reading only; it is not sent to the model. */

@@ -754,6 +754,7 @@ export const layer = Layer.effect(
           model: context.model.ref,
           hook: prepared.retry,
           retry: cause.isRetryable,
+          maxRetries: prepared.maxRetries,
         })
         if (!decision.retry) return yield* Effect.fail<Failure>({ error })
         yield* Effect.sleep(decision.delay)
