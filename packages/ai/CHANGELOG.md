@@ -34,6 +34,7 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 
 ### Changed
 
+- **SSE framing:** raised the maximum pending SSE event size from 10 MiB to 64 MiB (matching `opencode-ai`).
 - **Breaking: Zero HTTP timeouts are rejected:** `http.timeout` (and `parseTimeouts` / `decodeTimeout`) now rejects zero durations (`0`, `0n`, `Duration.zero`, `"0 millis"`, `"0 seconds"`, `[0, 0]`, `{ seconds: 0 }`, and zero `total`/`headers`/`chunk` fields) with `AIError.InvalidRequest` instead of treating a zero `total` as unlimited, matching `HttpTimeout`. Pass `false` (or `Duration.infinity` in Effect) to disable a timeout.
 - **Open Responses WebSocket:** deferred HTTP fallback body serialization (when auth does not read the body) and request compression (`zstd`/`gzip`) until a WebSocket turn actually falls back to HTTP, avoiding wasted CPU and retained buffers on successful WebSocket turns.
 - **OpenAI Chat hoisted tool attachments:** image, video, and audio attachments hoisted from tool results into the trailing `user` message now emit a preceding text part with the file's `name` (when non-empty) so parallel tool results remain distinguishable; PDF `file` parts continue to carry `file.filename` directly.
@@ -61,6 +62,7 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 
 ### Fixed
 
+- **Bedrock OpenAI Responses:** HTTP 400 `Input is too long.`, sent when the request body exceeds Bedrock's byte limit, classifies as payload-too-large so callers can trim media or compact.
 - **Anthropic Messages and Bedrock Converse:** serialize `undefined` historical tool-call `input` (including Anthropic `server_tool_use`) as `{}` instead of omitting the required `input` field.
 - **HTTP header precedence:** caller `http.headers` (and `Realtime.connect` `headers`) now override auth headers and the default `content-type: application/json` header case-insensitively across language, media, compaction, WebSocket, and realtime requests, matching `HttpOptions.headers`. Bedrock SigV4 signing headers, generated multipart `content-type` boundaries, Azure's removal of `authorization` when sending an API key, and missing-credential checks are unchanged.
 - **Bedrock Converse:** send `thinking-display-updates-2026-08-18` in `additionalModelRequestFields.anthropic_beta` when `thinking.display` is `"updates"`.
