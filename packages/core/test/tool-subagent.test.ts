@@ -3,6 +3,7 @@ import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } 
 import { AIError, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
+import fs from "fs/promises"
 import path from "path"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -35,6 +36,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
@@ -243,6 +245,83 @@ test("subagent wording describes one report when the child goes idle", () => {
   )
   expect(SubagentTool.description).not.toContain("each time the child goes idle")
 })
+
+it.effect("shows recent and OpenCode free-tier models for subagent selection", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const hooks = yield* PluginHooks.Service
+    const providers = yield* Provider.Service
+    const agents = yield* Agent.Service
+    const global = yield* Global.Service
+    yield* providers.transform((editor) => {
+      editor.update(Provider.ID.opencode, (provider) => {
+        provider.name = "OpenCode"
+        provider.activation = "enabled"
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("big-pickle"), (model) => {
+        model.name = "Big Pickle"
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("sample-free"), (model) => {
+        model.name = "Sample Free"
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("sample-paid"), (model) => {
+        model.name = "Sample Paid"
+        model.cost = [
+          {
+            input: Money.USDPerMillionTokens.make(1),
+            output: Money.USDPerMillionTokens.make(1),
+            cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+          },
+        ]
+      })
+      editor.models.update(Provider.ID.make("test"), Model.ID.make("recent-model"), (model) => {
+        model.name = "Recent Model"
+      })
+    })
+    yield* agents.transform((editor) => {
+      editor.update(toolIdentity.agent, (agent) => {
+        agent.mode = "primary"
+        agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
+      })
+      editor.update(Agent.ID.make("helper"), (agent) => {
+        agent.mode = "subagent"
+        agent.description = "Helper subagent"
+      })
+    })
+    yield* Effect.promise(() =>
+      fs.writeFile(
+        path.join(global.state, "model.json"),
+        JSON.stringify({
+          recent: [
+            { providerID: "test", modelID: "recent-model" },
+            { providerID: "opencode", modelID: "big-pickle" },
+            { providerID: "opencode", modelID: "missing" },
+          ],
+        }),
+      ),
+    )
+    yield* SubagentTool.Plugin.effect(yield* PluginHost.make(plugins, "test"))
+    const event = yield* hooks.trigger("session", "context", {
+      sessionID: Session.ID.make("ses_subagent_model_choices"),
+      agent: toolIdentity.agent,
+      model: Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("recent-model") }),
+      system: [],
+      messages: [],
+      tools: { [SubagentTool.name]: { description: "Spawns an agent", input: {} } },
+      options: {},
+    })
+    const description = event.tools[SubagentTool.name].description
+    expect(description).toContain("Available subagents:")
+    expect(description).toContain("- helper: Helper subagent")
+    expect(description).toContain("Recent models for the subagent `model` parameter (providerID/modelID):")
+    expect(description).toContain("- test/recent-model: Recent Model")
+    expect(description).toContain("- opencode/big-pickle: Big Pickle")
+    expect(description).toContain("OpenCode free-tier models for the subagent `model` parameter (providerID/modelID):")
+    expect(description).toContain("- opencode/sample-free: Sample Free")
+    expect(description).not.toContain("opencode/sample-paid")
+    expect(description).not.toContain("opencode/missing")
+  }),
+)
 
 describe("SubagentTool", () => {
   completionIt.live("admits one durable completion across live delivery and restart replay", () =>

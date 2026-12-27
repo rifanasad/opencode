@@ -3,13 +3,18 @@ export * as SubagentTool from "./subagent.js"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
 import { Effect, Predicate, Schema } from "effect"
+import path from "path"
 import { Agent } from "../../agent.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { Config } from "../../config.js"
 import { Job } from "../../job.js"
 import { Model } from "../../model.js"
+import { readRecent } from "../../model-preference.js"
 import { Permission } from "../../permission.js"
+import { Provider } from "../../provider.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
@@ -37,7 +42,7 @@ export const Input = Schema.Struct({
   prompt: Schema.String.annotate({ description: "The task for the subagent to perform" }),
   model: Schema.optionalKey(Schema.String).annotate({
     description:
-      'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first.',
+      'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. Pick from the recent models or OpenCode free-tier models (big-pickle and "*-free") listed below, or search with the models tool (recent=true, or free=true with provider="opencode"). The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID.',
   }),
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
@@ -67,6 +72,8 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
+    const fs = yield* FSUtil.Service
+    const global = yield* Global.Service
 
     const resolveModel = (input: string) => resolveModelRef(models, input)
 
@@ -245,16 +252,36 @@ export const Plugin = {
               Permission.evaluate(name, agent.id, selected.permissions).effect !== "deny",
           )
           .toSorted((a, b) => a.id.localeCompare(b.id))
-        if (available.length === 0) return
-        tool.description = [
-          tool.description,
-          "",
-          "Available subagents:",
-          ...available.map(
-            (agent) =>
-              `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}`,
-          ),
-        ].join("\n")
+        const catalog = yield* models.available()
+        const byRef = new Map(catalog.map((model) => [`${model.providerID}/${model.id}`, model]))
+        const recent = (yield* readRecent(fs, path.join(global.state, "model.json"))).flatMap((item) => {
+          const model = byRef.get(`${item.providerID}/${item.modelID}`)
+          return model ? [model] : []
+        })
+        const free = catalog.filter((model) => model.providerID === Provider.ID.opencode && Model.isFree(model))
+        const sections: string[] = []
+        if (available.length > 0)
+          sections.push(
+            "Available subagents:",
+            ...available.map(
+              (agent) =>
+                `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}`,
+            ),
+          )
+        if (recent.length > 0)
+          sections.push(
+            "",
+            "Recent models for the subagent `model` parameter (providerID/modelID):",
+            ...recent.map((model) => `- ${model.providerID}/${model.id}: ${model.name}`),
+          )
+        if (free.length > 0)
+          sections.push(
+            "",
+            "OpenCode free-tier models for the subagent `model` parameter (providerID/modelID):",
+            ...free.map((model) => `- ${model.providerID}/${model.id}: ${model.name}`),
+          )
+        if (sections.length === 0) return
+        tool.description = [tool.description, "", ...sections].join("\n")
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)

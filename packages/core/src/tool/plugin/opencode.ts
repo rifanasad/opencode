@@ -7,11 +7,15 @@ import { Model } from "@opencode/schema/model"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
 import { Effect, Schema } from "effect"
+import path from "path"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
+import { isFree } from "../../model.js"
+import { readRecent } from "../../model-preference.js"
 import { Permission } from "../../permission.js"
 import { Worktree } from "../../worktree.js"
 
@@ -65,6 +69,13 @@ export const ModelsInput = Schema.Struct({
   all: Schema.optionalKey(Schema.Boolean).annotate({
     description: "Include older versions of each model family. By default only the newest version is listed.",
   }),
+  recent: Schema.optionalKey(Schema.Boolean).annotate({
+    description: "Only list models from your recent model history, most recent first.",
+  }),
+  free: Schema.optionalKey(Schema.Boolean).annotate({
+    description:
+      'Only list free models: zero-priced offerings and OpenCode free-tier models such as big-pickle and "*-free".',
+  }),
   limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))).annotate({
     description: "Maximum number of models to return. Defaults to 20.",
   }),
@@ -102,6 +113,8 @@ export const Plugin = {
     const access = yield* FileAccess.Service
     const permission = yield* Permission.Service
     const environment = yield* Environment.Service
+    const fs = yield* FSUtil.Service
+    const global = yield* Global.Service
     const hook = (event: SessionHooks["context"]) =>
       Effect.sync(() => {
         if (!environment.local) return
@@ -251,7 +264,7 @@ export const Plugin = {
         draft.add({
           name: "models",
           description:
-            "Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.",
+            'Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free. Set recent=true for your recent models, or free=true with provider="opencode" for OpenCode free-tier models such as big-pickle and "*-free".',
           input: ModelsInput,
           output: ModelsOutput,
           options: { namespace: "opencode", codemode: { idempotent: true } },
@@ -263,7 +276,7 @@ export const Plugin = {
               const terms = input.query?.toLowerCase().split(/\s+/).filter(Boolean) ?? []
               const names = new Map((yield* ctx.provider.list()).data.map((provider) => [provider.id, provider.name]))
               const provider = input.provider?.toLowerCase()
-              const matching = (yield* ctx.model.list({ types: [input.type ?? "chat"] })).data
+              const candidates = (yield* ctx.model.list({ types: [input.type ?? "chat"] })).data
                 .filter(
                   (model) =>
                     provider === undefined ||
@@ -274,21 +287,30 @@ export const Plugin = {
                   const text = `${model.providerID}/${model.id} ${model.name}`.toLowerCase()
                   return terms.every((term) => text.includes(term))
                 })
-                .toSorted(
-                  (left, right) =>
-                    Number(right.providerID === own) - Number(left.providerID === own) ||
-                    left.providerID.localeCompare(right.providerID) ||
-                    right.time.released - left.time.released,
-                )
-                // When browsing, hide older versions only: a family's same-day siblings, like free and paid offerings,
-                // stay listed. A search lists every match, so a version the user names is never hidden.
-                .filter((model, _, sorted) => {
-                  if (input.all || terms.length > 0 || model.family === undefined) return true
-                  const newest = sorted.find(
-                    (other) => other.providerID === model.providerID && other.family === model.family,
-                  )
-                  return newest?.time.released === model.time.released
-                })
+                .filter((model) => !input.free || isFree(model))
+              const matching = input.recent
+                ? (yield* readRecent(fs, path.join(global.state, "model.json"))).flatMap((recent) => {
+                    const model = candidates.find(
+                      (model) => model.providerID === recent.providerID && model.id === recent.modelID,
+                    )
+                    return model ? [model] : []
+                  })
+                : candidates
+                    .toSorted(
+                      (left, right) =>
+                        Number(right.providerID === own) - Number(left.providerID === own) ||
+                        left.providerID.localeCompare(right.providerID) ||
+                        right.time.released - left.time.released,
+                    )
+                    // When browsing, hide older versions only: a family's same-day siblings, like free and paid offerings,
+                    // stay listed. A search lists every match, so a version the user names is never hidden.
+                    .filter((model, _, sorted) => {
+                      if (input.all || terms.length > 0 || model.family === undefined) return true
+                      const newest = sorted.find(
+                        (other) => other.providerID === model.providerID && other.family === model.family,
+                      )
+                      return newest?.time.released === model.time.released
+                    })
               const page = matching.slice(offset, offset + limit)
               const providers = Array.from(new Set(page.map((model) => model.providerID))).map((id) => ({
                 id,

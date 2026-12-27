@@ -442,6 +442,13 @@ function preferFree(models: Info[]) {
   return [...picks, ...models.filter((model) => !picks.includes(model))]
 }
 
+/** Free to use: zero-priced tiers, and OpenCode's free-tier offerings such as big-pickle and *-free. */
+export function isFree(model: Pick<Info, "providerID" | "id" | "cost">) {
+  if (model.providerID === Provider.ID.opencode && (model.id === "big-pickle" || model.id.endsWith("-free")))
+    return true
+  return model.cost.length > 0 && model.cost.every((cost) => cost.input === 0 && cost.output === 0)
+}
+
 export function supportsText(model: Pick<Info, "capabilities">) {
   return (
     (model.capabilities.input.length === 0 || model.capabilities.input.some((item) => item.startsWith("text"))) &&

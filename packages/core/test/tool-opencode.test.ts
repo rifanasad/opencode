@@ -19,9 +19,12 @@ import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { WorktreeTable } from "@opencode/core/worktree/sql"
 import { WorktreeStrategies } from "@opencode/core/worktree/strategies"
 import { Workspace } from "@opencode/core/workspace"
+import { Global } from "@opencode/util/global"
 import { Model } from "@opencode/schema/model"
+import { Money } from "@opencode/schema/money"
 import { Effect, Layer } from "effect"
 import { initRepo } from "./fixture/git"
+import { tempGlobalLayer } from "./fixture/global"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -156,6 +159,116 @@ it.effect("groups available models by provider with paging", () =>
     })
     expect(yield* run({ query: "old" })).toMatchObject({ total: 1, providers: [{ models: [gammaOld] }] })
     expect(yield* run({ provider: "other", query: "alpha" })).toEqual({ providers: [], total: 0, next: null })
+  }),
+)
+
+const modelPreferenceIt = testEffect(
+  makePluginTestLayer(undefined, undefined, [Global.node.replace(tempGlobalLayer)]),
+)
+
+modelPreferenceIt.effect("filters models by recent history and free tier", () =>
+  Effect.gen(function* () {
+    const providers = yield* Provider.Service
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    const global = yield* Global.Service
+    const pluginHost = yield* PluginHost.make(plugins, "test")
+    yield* providers.transform((editor) => {
+      editor.models.update(Provider.ID.make("test"), Model.ID.make("alpha"), (model) => {
+        model.name = "Alpha"
+        model.time.released = 300
+      })
+      editor.update(Provider.ID.opencode, (provider) => {
+        provider.name = "OpenCode"
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("big-pickle"), (model) => {
+        model.name = "Big Pickle"
+        model.time.released = 250
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("preview-free"), (model) => {
+        model.name = "Preview Free"
+        model.time.released = 200
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("zero-priced"), (model) => {
+        model.name = "Zero Priced"
+        model.time.released = 150
+        model.cost = [
+          {
+            input: Money.USDPerMillionTokens.zero,
+            output: Money.USDPerMillionTokens.zero,
+            cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+          },
+        ]
+      })
+      editor.models.update(Provider.ID.opencode, Model.ID.make("paid"), (model) => {
+        model.name = "Paid"
+        model.time.released = 100
+        model.cost = [
+          {
+            input: Money.USDPerMillionTokens.make(1),
+            output: Money.USDPerMillionTokens.make(2),
+            cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+          },
+        ]
+      })
+    })
+    yield* OpenCodeTools.Plugin.effect(pluginHost)
+    const session = yield* sessions.create({
+      location: Location.Ref.make({ directory: location.directory }),
+      model: Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("alpha") }),
+    })
+    yield* Effect.promise(() =>
+      fs.writeFile(
+        path.join(global.state, "model.json"),
+        JSON.stringify({
+          recent: [
+            { providerID: "opencode", modelID: "preview-free", ignored: true },
+            { providerID: "test", modelID: "alpha" },
+            { providerID: "opencode", modelID: "preview-free" },
+            { providerID: "opencode", modelID: "missing" },
+            null,
+          ],
+        }),
+      ),
+    )
+    const registry = yield* Tool.Service
+    const run = (input: Record<string, unknown>) =>
+      executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: `call-${JSON.stringify(input)}`,
+          name: "execute",
+          input: { code: `return await tools.opencode.models(${JSON.stringify(input)})` },
+        },
+      }).pipe(
+        Effect.map((result) =>
+          JSON.parse(result.content?.[0]?.type === "text" ? result.content[0].text : "") as {
+            total: number
+            next: number | null
+            providers: Array<{ id: string; models: Array<{ id: string }> }>
+          },
+        ),
+      )
+    const ids = (result: { providers: Array<{ models: Array<{ id: string }> }> }) =>
+      result.providers.flatMap((provider) => provider.models.map((model) => model.id))
+
+    // Recent models keep their saved order, skip duplicates, and drop unavailable entries.
+    const recent = yield* run({ recent: true })
+    expect(recent.total).toBe(2)
+    expect(ids(recent)).toEqual(["opencode/preview-free", "test/alpha"])
+    const page = yield* run({ recent: true, limit: 1 })
+    expect(ids(page)).toEqual(["opencode/preview-free"])
+    expect(page.next).toBe(1)
+    expect(ids(yield* run({ recent: true, free: true }))).toEqual(["opencode/preview-free"])
+
+    // Free includes OpenCode free-tier names and zero-priced models, but not missing prices or paid models.
+    const free = yield* run({ free: true })
+    expect(ids(free)).toEqual(["opencode/big-pickle", "opencode/preview-free", "opencode/zero-priced"])
+    expect(free.total).toBe(3)
+    expect(ids(yield* run({ provider: "opencode", free: true, query: "paid" }))).toEqual([])
   }),
 )
 
