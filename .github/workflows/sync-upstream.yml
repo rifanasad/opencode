@@ -1,0 +1,65 @@
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    name: sync upstream dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout termux
+        uses: actions/checkout@v4
+        with:
+          ref: termux
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Mirror upstream dev branch
+        run: |
+          git remote add upstream https://github.com/anomalyco/opencode.git
+          git fetch --no-tags upstream dev
+          echo "upstream/dev is $(git rev-parse --short upstream/dev)"
+          git push origin refs/remotes/upstream/dev:refs/heads/dev --force
+
+      - name: Merge upstream/dev into termux
+        id: merge
+        run: |
+          git checkout termux
+          if git merge-base --is-ancestor upstream/dev HEAD; then
+            echo "termux already contains upstream/dev"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit upstream/dev; then
+            echo "::error::Merge conflict while merging upstream/dev into termux. Resolve the conflict locally; termux was not updated."
+            git merge --abort || true
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push termux
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin termux
+
+      - name: Trigger Termux build
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run build-termux.yml --repo "${{ github.repository }}" --ref termux

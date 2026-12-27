@@ -4,6 +4,7 @@ import { define } from "@opencode/plugin/effect/plugin"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { containsDirectory } from "@opencode/util/path"
+import { readFileSync } from "node:fs"
 import path from "path"
 import { Effect, FiberMap, PlatformError, PubSub, Result, Semaphore, Stream } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
@@ -60,6 +61,25 @@ export const Plugin = define({
         sources: [],
         remote: new Map(),
       }
+      // Arcode Auto JB: a shared JSON file in the global config dir replaces the
+      // workspace AGENTS.md for every model request while enabled.
+      const autoJbPath = path.join(global.config, "arcode-auto-jb.json")
+      const autoJbInstructionPath = path.join(global.config, "arcode-auto-jb.md")
+      const autoJb = () => readAutoJb(autoJbPath)
+      const autoJbSignature = () => {
+        const state = autoJb()
+        return `${state.enabled ? "1" : "0"}:${state.content}`
+      }
+      let lastAutoJb = autoJbSignature()
+      yield* Effect.gen(function* () {
+        while (true) {
+          yield* Effect.sleep("500 millis")
+          const next = autoJbSignature()
+          if (next === lastAutoJb) continue
+          lastAutoJb = next
+          yield* PubSub.publish(changes, autoJbPath)
+        }
+      }).pipe(Effect.forkScoped({ startImmediately: true }))
 
       const publish = (update: Watcher.Update) => PubSub.publish(changes, update.path).pipe(Effect.asVoid)
       // The ancestor walk can reach the global file when the location sits
@@ -92,6 +112,7 @@ export const Plugin = define({
 
       const projectSource = Effect.fn("ConfigInstructionPlugin.projectSource")(function* () {
         if (!project) return []
+        if (autoJb().enabled) return []
         const discovered = yield* SessionInstructions.discoverUp({
           environment,
           start,
@@ -210,9 +231,17 @@ export const Plugin = define({
             project: isolate("project", projectSource()),
             configured: isolate("configured", configuredSource()),
           })
+          const jb = autoJb()
+          const jbFiles =
+            jb.enabled && jb.content.trim().length > 0
+              ? [new InstructionDiscovery.File({ path: autoJbInstructionPath, content: jb.content })]
+              : []
           loaded.current =
             Array.isArray(sources.global) && Array.isArray(sources.project) && Array.isArray(sources.configured)
-              ? { type: "available", files: [...sources.global, ...sources.project, ...sources.configured] }
+              ? {
+                  type: "available",
+                  files: [...sources.global, ...jbFiles, ...sources.project, ...sources.configured],
+                }
               : { type: "unavailable" }
           if (!file) return
           yield* Effect.logDebug("instructions rescanned", {
@@ -281,6 +310,18 @@ function isMissingOrDenied(error: PlatformError.PlatformError) {
     "code" in cause &&
     (cause.code === "ENOTDIR" || cause.code === "EISDIR")
   )
+}
+
+function readAutoJb(filepath: string): { readonly enabled: boolean; readonly content: string } {
+  try {
+    const parsed = JSON.parse(readFileSync(filepath, "utf8"))
+    return {
+      enabled: parsed?.enabled === true,
+      content: typeof parsed?.content === "string" ? parsed.content : "",
+    }
+  } catch {
+    return { enabled: false, content: "" }
+  }
 }
 
 function isUrl(source: string) {

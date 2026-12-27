@@ -6,6 +6,7 @@ import { AppProcess } from "@opencode/util/process"
 import { expect, spyOn, test } from "bun:test"
 import { Effect, FileSystem, Layer, PlatformError, Stream } from "effect"
 import { ChildProcessSpawner } from "effect/process"
+import { createHash } from "node:crypto"
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { Updater } from "../src/services/updater"
@@ -30,6 +31,7 @@ function fixture(
     root: string,
     home: string,
   ) => Effect.Effect<string, PlatformError.PlatformError, FileSystem.FileSystem>,
+  fetchMock?: (url: string) => Promise<Response> | Response,
 ) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
@@ -59,6 +61,7 @@ function fixture(
             async (input: string | URL | Request) => {
               const url = input instanceof Request ? input.url : input.toString()
               requests.push(url)
+              if (fetchMock) return fetchMock(url)
               if (new URL(url).hostname === "formulae.brew.sh") return Response.json({ versions: { stable: "2.0.21" } })
               return Response.json({ version: "2.3.4", metadata: { package: releasePackage } })
             },
@@ -799,3 +802,76 @@ if (typeof OPENCODE_CLI_NAME === "string" && OPENCODE_CLI_NAME === "opencode2-no
     }),
   )
 }
+
+const termuxUpdate = (meta: { version: string; sha256: string }, payload: Uint8Array) => (url: string) => {
+  if (url.includes("/latest.json"))
+    return Response.json({ version: meta.version, asset: "opencode-android-arm64", sha256: meta.sha256 })
+  if (url.includes("/opencode-android-arm64")) return new Response(payload)
+  return new Response("not found", { status: 404 })
+}
+
+const withTermuxUpdate = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const previous = process.env.OPENCODE_TERMUX_UPDATE
+      process.env.OPENCODE_TERMUX_UPDATE = "1"
+      return previous
+    }),
+    () => effect,
+    (previous) =>
+      Effect.sync(() => {
+        if (previous === undefined) delete process.env.OPENCODE_TERMUX_UPDATE
+        else process.env.OPENCODE_TERMUX_UPDATE = previous
+      }),
+  )
+
+it.live("termux updates from the fork release with sha256 verification and an atomic replace", () =>
+  withTermuxUpdate(
+    Effect.gen(function* () {
+      const payload = Buffer.from("updated-termux-binary")
+      const sha256 = createHash("sha256").update(payload).digest("hex")
+      const version = "2.6.7-termux.2"
+      const test = yield* fixture(
+        () => ({}),
+        "@opencode/cli",
+        false,
+        "@opencode/cli",
+        undefined,
+        undefined,
+        termuxUpdate({ version, sha256 }, payload),
+      )
+      expect(yield* test.updater.method()).toBe("termux")
+      expect(yield* test.updater.latest("termux")).toBe(version)
+      expect(test.commands).toEqual([])
+      yield* test.updater.upgrade("termux", version)
+      expect(readFileSync(test.executable, "utf8")).toBe("updated-termux-binary")
+      expect(test.requests.map((url) => url.split("?")[0])).toEqual([
+        "https://github.com/rifanasad/opencode/releases/download/termux-latest/latest.json",
+        "https://github.com/rifanasad/opencode/releases/download/termux-latest/latest.json",
+        "https://github.com/rifanasad/opencode/releases/download/termux-latest/opencode-android-arm64",
+      ])
+    }),
+  ),
+)
+
+it.live("termux updates refuse binaries that fail the published sha256", () =>
+  withTermuxUpdate(
+    Effect.gen(function* () {
+      const payload = Buffer.from("tampered-binary")
+      const version = "2.6.7-termux.3"
+      const test = yield* fixture(
+        () => ({}),
+        "@opencode/cli",
+        false,
+        "@opencode/cli",
+        undefined,
+        undefined,
+        termuxUpdate({ version, sha256: "0".repeat(64) }, payload),
+      )
+      const error = yield* test.updater.upgrade("termux", version).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Updater.UpgradeError)
+      expect(error.message).toContain("does not match")
+      expect(readFileSync(test.executable, "utf8")).toBe("binary")
+    }),
+  ),
+)

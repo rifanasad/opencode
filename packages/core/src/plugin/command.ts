@@ -6,8 +6,11 @@ import { Bus } from "../bus.js"
 import { Command } from "../command.js"
 import { Location } from "../location.js"
 import { Mcp } from "../mcp/index.js"
+import { Skill } from "../skill.js"
 import PROMPT_INITIALIZE from "./command/initialize.txt"
 import PROMPT_REVIEW from "./command/review.txt"
+
+const DEEPWORK_SKILL = Skill.ID.make("deepwork")
 
 export const Plugin = define({
   id: "opencode.command",
@@ -45,6 +48,25 @@ export const Plugin = define({
               .pipe(Effect.asVoid),
         })
       }
+      // DeepWork is entered through this command and uses the built-in DeepWork skill's
+      // methodology directly; the command only attaches the skill, so the workflow lives in one place.
+      editor.add({
+        name: "deepwork",
+        description: "start or resume a DeepWork run",
+        execute: (input) =>
+          ctx.session
+            .prompt({
+              ...input.prompt,
+              sessionID: input.sessionID,
+              text: input.prompt.text.trim() || "Start or resume a DeepWork run for this project.",
+              skills: [
+                ...(input.prompt.skills ?? []).filter((skill) => skill.id !== DEEPWORK_SKILL),
+                { id: DEEPWORK_SKILL },
+              ],
+              delivery: input.delivery,
+            })
+            .pipe(Effect.asVoid),
+      })
       for (const prompt of loaded.prompts) {
         const name = mcpCommandName(prompt.server, prompt.name)
         const declared = prompt.arguments ?? []

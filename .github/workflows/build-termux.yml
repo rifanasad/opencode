@@ -1,0 +1,105 @@
+name: build-termux
+
+on:
+  push:
+    branches: [termux]
+  workflow_dispatch:
+
+concurrency:
+  group: build-termux-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.4.5
+          cache: "false"
+
+      - name: Typecheck
+        timeout-minutes: 30
+        run: bun run typecheck:tsc
+
+      - name: Core DeepWork tests
+        run: bun run test test/plugin/skill.test.ts test/plugin/command.test.ts
+        working-directory: packages/core
+
+      - name: CLI updater tests
+        run: bun test --timeout 30000 test/updater-install.test.ts
+        working-directory: packages/cli
+
+      - name: TUI Auto JB tests
+        run: bun test --timeout 30000 test/feature-plugins/auto-jb.test.ts
+        working-directory: packages/tui
+
+  build:
+    name: build android-arm64
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Build Termux binary
+        env:
+          OPENCODE_TERMUX_BUILD: ${{ github.run_number }}
+          OPENCODE_CHANNEL: latest
+        run: bash scripts/build-termux.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-termux-android-arm64
+          path: dist-termux/
+          if-no-files-found: error
+
+      - name: Publish rolling release (binaries first)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          repo="${{ github.repository }}"
+          files="dist-termux/opencode-android-arm64 dist-termux/opencode-android-arm64.sha256 dist-termux/BUILDINFO.json"
+          notes="Rolling Android arm64 (Termux) build of termux at ${GITHUB_SHA} (run ${GITHUB_RUN_NUMBER})."
+          if gh release view termux-latest --repo "$repo" >/dev/null 2>&1; then
+            gh release upload termux-latest $files --repo "$repo" --clobber
+            gh release edit termux-latest --repo "$repo" --title "Termux build (latest)" --notes "$notes"
+          else
+            gh release create termux-latest $files --repo "$repo" --target "$GITHUB_SHA" --title "Termux build (latest)" --notes "$notes" --prerelease
+          fi
+
+      - name: Publish rolling release (metadata last)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload termux-latest dist-termux/latest.json --repo "${{ github.repository }}" --clobber
+
+      - name: Summary
+        run: |
+          {
+            echo "## Termux build"
+            echo
+            echo '```json'
+            cat dist-termux/latest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

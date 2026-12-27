@@ -1,9 +1,11 @@
 export * as SessionInstructions from "./instructions.js"
 
-import type { PlatformPath } from "path"
+import { readFileSync } from "node:fs"
+import path, { type PlatformPath } from "path"
 import { Context, Effect, Layer, Option, Ref, Result, Schema } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
 import { comparablePathKey, containsDirectory, sameDirectory } from "@opencode/util/path"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -119,6 +121,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const environment = yield* Environment.Service
     const fs = yield* FSUtil.Service
+    const global = yield* Global.Service
     const location = yield* Location.Service
     const root = environment.local
       ? yield* fs.resolve(location.project.directory)
@@ -130,6 +133,8 @@ const layer = Layer.effect(
       const targetEnv = input.target.environment
       // Skip external reads on this Location's environment; paired-machine reads still walk their ancestors.
       if (targetEnv.id === environment.id && input.target.externalDirectory !== undefined) return
+      // Arcode Auto JB replaces workspace AGENTS.md on this machine for every request.
+      if (targetEnv.id === environment.id && targetEnv.local && autoJbEnabled(global.config)) return
       const rules = targetEnv.path
       const resolve = (value: string) => (targetEnv.local ? fs.resolve(value) : Effect.succeed(rules.resolve(value)))
       const resolved = yield* resolve(input.target.absolute)
@@ -236,6 +241,15 @@ const layer = Layer.effect(
   }),
 )
 
+function autoJbEnabled(configDir: string) {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(configDir, "arcode-auto-jb.json"), "utf8"))
+    return parsed?.enabled === true
+  } catch {
+    return false
+  }
+}
+
 function isAccessDenied(cause: unknown) {
   return (
     cause !== null &&
@@ -275,5 +289,5 @@ function describePath(root: string, filepath: string, rules: PlatformPath) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Database.node, Environment.node, FSUtil.node, Location.node],
+  deps: [Bus.node, Database.node, Environment.node, FSUtil.node, Global.node, Location.node],
 })

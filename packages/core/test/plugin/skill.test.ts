@@ -65,6 +65,20 @@ describe("SkillPlugin.Plugin", () => {
       )
       expect(report?.content).toContain("- opencode version: 1.2.3")
       expect(report?.content).toContain("- install/channel: beta")
+
+      const deepwork = skills.find((item) => item.id === "deepwork")
+      expect(skills).toContainEqual(
+        expect.objectContaining({
+          id: "deepwork",
+          name: "DeepWork",
+          path: "skill://deepwork/SKILL.md",
+          description: expect.stringContaining("resumable engineering work"),
+        }),
+      )
+      expect(deepwork?.autoinvoke).not.toBe(false)
+      expect(deepwork?.content).toContain(".deepwork/runs/<RUN_ID>/PROGRESS.md")
+      expect(deepwork?.content).toContain("MUST")
+      expect(deepwork?.content).toContain("3 automatic fix cycles")
     }),
   )
 

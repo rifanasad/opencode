@@ -2,6 +2,9 @@ export * as InstructionState from "./instruction-state.js"
 
 import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm"
 import { Effect, Option, Schema } from "effect"
+import { readFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import type { Database } from "../database/database.js"
 import type { Bus } from "../bus.js"
 import { Instructions } from "../instructions/index.js"
@@ -208,6 +211,58 @@ export const at = Effect.fn("InstructionState.at")(function* (
 
 const decodeDelta = Schema.decodeUnknownOption(Instructions.Delta)
 
+// Arcode Auto JB: the epoch baseline is prompt-cache friendly, so a mid-session toggle would otherwise keep
+// the previous workspace AGENTS.md in the system prompt and only append a removal notice. Render the
+// current `core/instructions` value in the baseline once Auto JB has been involved in the session.
+const AUTO_JB_KEY = "core/instructions"
+const AUTO_JB_INSTRUCTION_FILE = "arcode-auto-jb.md"
+
+function autoJbConfigDir() {
+  return (
+    process.env.OPENCODE_CONFIG_DIR ??
+    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode")
+  )
+}
+
+function autoJbEnabled() {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(autoJbConfigDir(), "arcode-auto-jb.json"), "utf8"))
+    return parsed?.enabled === true
+  } catch {
+    return false
+  }
+}
+
+function autoJbFiles(value: Schema.Json | undefined) {
+  if (!Array.isArray(value)) return false
+  const target = path.join(autoJbConfigDir(), AUTO_JB_INSTRUCTION_FILE)
+  return value.some(
+    (file) =>
+      file !== null &&
+      typeof file === "object" &&
+      !Array.isArray(file) &&
+      (file as { path?: Schema.Json }).path === target,
+  )
+}
+
+const baselineValues = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  values: Readonly<Record<string, Schema.Json>>,
+  currentValues: Instructions.Values,
+  blobs: ReadonlyMap<Instructions.Hash, Schema.Json>,
+) {
+  if (!autoJbEnabled() && !autoJbFiles(values[AUTO_JB_KEY])) return values
+  const next = { ...values }
+  const current = currentValues[AUTO_JB_KEY]
+  if (current === undefined) {
+    delete next[AUTO_JB_KEY]
+    return next
+  }
+  const loaded = blobs.has(current) ? blobs : yield* loadBlobs(db, [current])
+  next[AUTO_JB_KEY] = requireBlob(loaded, current)
+  return next
+})
+
 /** Renders the epoch baseline shown at the start of every model request. */
 export const initial = Effect.fn("InstructionState.initial")(function* (
   db: DatabaseService,
@@ -216,8 +271,14 @@ export const initial = Effect.fn("InstructionState.initial")(function* (
 ) {
   const state = yield* find(db, sessionID)
   if (!state) return yield* Effect.die(new Error(`Instruction state not found during assembly: ${sessionID}`))
-  const blobs = yield* loadBlobs(db, Object.values(state.initial_values))
-  return Instructions.renderInitial(instructions, dereference(state.initial_values, blobs))
+  const blobs = yield* loadBlobs(db, [...Object.values(state.initial_values), ...Object.values(state.current_values)])
+  const values = yield* baselineValues(
+    db,
+    dereference(state.initial_values, blobs),
+    state.current_values,
+    blobs,
+  )
+  return Instructions.renderInitial(instructions, values)
 })
 
 /** The current instruction values, used to seed a fork's baseline. */
@@ -252,8 +313,14 @@ export const preview = Effect.fn("InstructionState.preview")(function* (
     return { initial: Instructions.renderInitial(instructions, values), update: "" }
   }
   const stored = yield* loadBlobs(db, [...Object.values(state.initial_values), ...Object.values(state.current_values)])
+  const values = yield* baselineValues(
+    db,
+    dereference(state.initial_values, stored),
+    state.current_values,
+    stored,
+  )
   return {
-    initial: Instructions.renderInitial(instructions, dereference(state.initial_values, stored)),
+    initial: Instructions.renderInitial(instructions, values),
     update: Instructions.renderUpdate(
       instructions,
       dereference(state.current_values, stored),

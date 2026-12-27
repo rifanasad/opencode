@@ -7,6 +7,7 @@ import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
 import { CommandPlugin } from "@opencode/core/plugin/command"
 import { AbsolutePath } from "@opencode/core/schema"
+import { Skill } from "@opencode/core/skill"
 import { Session } from "@opencode/schema/session"
 import { SessionInbox } from "@opencode/schema/session-inbox"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -130,6 +131,69 @@ describe("CommandPlugin.Plugin", () => {
           text: PROMPT_REVIEW.replace("${path}", project).replaceAll("$ARGUMENTS", ""),
           files: undefined,
           delivery: "steer",
+        },
+      ])
+    }),
+  )
+
+  it.effect("registers deepwork and attaches the built-in skill once without duplicating its workflow", () =>
+    Effect.gen(function* () {
+      const command = yield* Command.Service
+      const prompts: {
+        text: string
+        skills?: readonly { readonly id: string }[]
+        delivery?: "steer" | "queue"
+      }[] = []
+      yield* CommandPlugin.Plugin.effect(
+        host({
+          command: {
+            list: () => Effect.die("unused command.list"),
+            transform: command.transform,
+            reload: command.reload,
+          },
+          session: {
+            prompt: (input) =>
+              Effect.sync(() => {
+                prompts.push({ text: input.text, skills: input.skills, delivery: input.delivery })
+                return SessionInbox.User.make({
+                  id: SessionMessage.ID.make("msg_test"),
+                  sessionID: input.sessionID,
+                  time: { created: DateTime.makeUnsafe(0) },
+                  type: "user",
+                  payload: { text: input.text },
+                  delivery: input.delivery ?? "steer",
+                })
+              }),
+          },
+        }),
+      ).pipe(Effect.provideService(Mcp.Service, emptyMcp), Effect.provide(locationLayer))
+
+      expect(yield* command.get("deepwork")).toMatchObject({
+        name: "deepwork",
+        description: "start or resume a DeepWork run",
+      })
+      yield* command.execute({
+        name: "deepwork",
+        invocation: {
+          sessionID: Session.ID.make("ses_test"),
+          prompt: { text: "  add caching  " },
+          delivery: "steer",
+        },
+      })
+      yield* command.execute({
+        name: "deepwork",
+        invocation: {
+          sessionID: Session.ID.make("ses_test"),
+          prompt: { text: "", skills: [{ id: Skill.ID.make("deepwork") }] },
+          delivery: "queue",
+        },
+      })
+      expect(prompts).toEqual([
+        { text: "add caching", skills: [{ id: "deepwork" }], delivery: "steer" },
+        {
+          text: "Start or resume a DeepWork run for this project.",
+          skills: [{ id: "deepwork" }],
+          delivery: "queue",
         },
       ])
     }),

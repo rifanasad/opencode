@@ -4,6 +4,7 @@ import { EffectFlock } from "@opencode/util/effect-flock"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_VERSION } from "../version"
 import { Context, Duration, Effect, FileSystem, Layer, Option, Ref, Schema } from "effect"
 import { ChildProcess } from "effect/process"
+import { createHash } from "node:crypto"
 import { parse, type ParseError } from "jsonc-parser"
 import path from "node:path"
 import { stripVTControlCharacters } from "node:util"
@@ -11,9 +12,23 @@ import { RetainedImage } from "./retained-image"
 import { action, parseReleaseVersion, type Policy } from "./updater-action"
 import { errorMessage } from "../util/error"
 
-export const methods = ["curl", "npm", "pnpm", "bun", "yarn", "vp", "brew", "winget"] as const
+export const methods = ["curl", "npm", "pnpm", "bun", "yarn", "vp", "brew", "winget", "termux"] as const
 
 export type Method = (typeof methods)[number]
+
+// The Termux fork publishes its own standalone builds as assets of a rolling
+// GitHub release. `OPENCODE_ARTIFACT` is compiled as "termux" for the Android
+// target in packages/cli/script/build.ts; the env override lets tests exercise
+// this path without building an Android binary.
+const TERMUX_UPDATE_REPO = "rifanasad/opencode"
+const TERMUX_UPDATE_TAG = "termux-latest"
+const TERMUX_UPDATE_BASE = `https://github.com/${TERMUX_UPDATE_REPO}/releases/download/${TERMUX_UPDATE_TAG}`
+const TERMUX_UPDATE_META = `${TERMUX_UPDATE_BASE}/latest.json`
+const TERMUX_UPDATE_BINARY = `${TERMUX_UPDATE_BASE}/opencode-android-arm64`
+
+function isTermuxBuild() {
+  return OPENCODE_ARTIFACT === "termux" || process.env.OPENCODE_TERMUX_UPDATE === "1"
+}
 export type RunResult = { readonly type: "available" | "installed"; readonly version: string }
 export type CheckResult = RunResult | { readonly type: "unavailable"; readonly message: string }
 
@@ -47,6 +62,15 @@ const decodeVpPackages = Schema.decodeUnknownOption(
 const decodeManifestVersion = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ version: Schema.String })),
 )
+const decodeTermuxMetadata = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.String,
+      asset: Schema.String,
+      sha256: Schema.String,
+    }),
+  ),
+)
 
 const installNames: Record<Method, string> = {
   curl: "The OpenCode installer",
@@ -57,6 +81,7 @@ const installNames: Record<Method, string> = {
   vp: "Vite+",
   brew: "Homebrew",
   winget: "WinGet",
+  termux: "The Termux build",
 }
 
 const wingetPackage = "Anomaly.OpenCode"
@@ -233,6 +258,96 @@ const make = Effect.gen(function* () {
       )
   })
 
+  const termuxRelease = Effect.fnUntraced(function* () {
+    const failure = (detail: string, cause?: unknown) =>
+      new UpgradeError(
+        {
+          title: "Could not check for the Termux build update",
+          detail,
+          retry: "Check your network, then run /update or `opencode upgrade` again.",
+        },
+        cause === undefined ? undefined : { cause },
+      )
+    const response = yield* Effect.tryPromise({
+      try: (signal) =>
+        fetch(`${TERMUX_UPDATE_META}?t=${Date.now()}`, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+          headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+        }),
+      catch: (cause) => failure(errorDetail(cause), cause),
+    })
+    if (!response.ok)
+      return yield* Effect.fail(failure(`GitHub returned HTTP ${response.status} for the ${TERMUX_UPDATE_TAG} release.`))
+    const text = yield* Effect.tryPromise({
+      try: () => response.text(),
+      catch: (cause) => failure(errorDetail(cause), cause),
+    })
+    const metadata = Option.getOrUndefined(decodeTermuxMetadata(text))
+    if (!metadata || !metadata.asset || !metadata.sha256 || !parseReleaseVersion(metadata.version))
+      return yield* Effect.fail(failure("The Termux release metadata is incomplete or invalid."))
+    return { package: metadata.asset, version: metadata.version, sha256: metadata.sha256 }
+  })
+
+  const termuxInstall = Effect.fnUntraced(function* (version: string) {
+    const failure = (title: string, detail: string, cause?: unknown) =>
+      new UpgradeError(
+        {
+          title,
+          detail,
+          retry: "Try again later, or download the latest release from GitHub.",
+        },
+        cause === undefined ? undefined : { cause },
+      )
+    const metadata = yield* termuxRelease()
+    if (metadata.version !== version)
+      return yield* Effect.fail(
+        failure(
+          "The Termux update changed while installing",
+          `Requested ${version}, but the latest Termux release is now ${metadata.version}.`,
+        ),
+      )
+    const response = yield* Effect.tryPromise({
+      try: (signal) =>
+        fetch(`${TERMUX_UPDATE_BINARY}?t=${Date.now()}`, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+          headers: { Accept: "application/octet-stream", "Cache-Control": "no-cache" },
+        }),
+      catch: (cause) => failure("Could not download the Termux build", errorDetail(cause), cause),
+    })
+    if (!response.ok)
+      return yield* Effect.fail(
+        failure("Could not download the Termux build", `GitHub returned HTTP ${response.status}.`),
+      )
+    const bytes = new Uint8Array(
+      yield* Effect.tryPromise({
+        try: () => response.arrayBuffer(),
+        catch: (cause) => failure("Could not download the Termux build", errorDetail(cause), cause),
+      }),
+    )
+    const digest = createHash("sha256").update(bytes).digest("hex")
+    if (digest !== metadata.sha256)
+      return yield* Effect.fail(
+        failure(
+          "The Termux update failed verification",
+          `The downloaded binary's SHA-256 (${digest}) does not match the release metadata (${metadata.sha256}).`,
+        ),
+      )
+    const temporary = `${executable}.update-${process.pid}-${Date.now()}.tmp`
+    yield* fs.writeFile(temporary, bytes).pipe(
+      Effect.andThen(fs.chmod(temporary, 0o755)),
+      Effect.andThen(fs.rename(temporary, executable)),
+      Effect.catch((cause) =>
+        fs
+          .remove(temporary, { force: true })
+          .pipe(
+            Effect.ignore,
+            Effect.andThen(Effect.fail(failure("Could not replace the Termux binary", errorDetail(cause), cause))),
+          ),
+      ),
+    )
+    yield* Effect.logInfo("installed Termux update", { version, executable })
+  })
+
   const suffix = process.platform === "win32" ? ".exe" : ""
   const curlBinaries = yield* Effect.forEach(["opencode", "opencode-server"], (name) => {
     const file = path.resolve(global.home, ".opencode", "bin", `${name}${suffix}`)
@@ -257,6 +372,7 @@ const make = Effect.gen(function* () {
   })
 
   const method = Effect.fnUntraced(function* () {
+    if (isTermuxBuild()) return "termux"
     if (installedCurl) return "curl"
     if (installedFormula) return "brew"
     if (installedWinget) return "winget"
@@ -291,7 +407,7 @@ const make = Effect.gen(function* () {
 
   const removalCommand = (method: Method) => {
     if (method === "winget") return ["winget", "uninstall", ...wingetArgs]
-    if (method === "curl" || method === "brew" || !installedPackage) return undefined
+    if (method === "curl" || method === "brew" || method === "termux" || !installedPackage) return undefined
     const commands = {
       npm: [npm, "uninstall", "--global", ...npmPrefixArgs, installedPackage],
       pnpm: ["pnpm", "remove", "--global", installedPackage],
@@ -318,6 +434,10 @@ const make = Effect.gen(function* () {
   }
 
   const release = Effect.fnUntraced(function* (method?: Method) {
+    if (method === "termux") {
+      const data = yield* termuxRelease()
+      return { package: data.package, version: data.version }
+    }
     const distribution = method === "brew" ? "homebrew" : "npm"
     // Homebrew Core builds its formula on its own schedule, so the tap release does not describe it.
     const core = method === "brew" && installedFormula === "opencode"
@@ -484,6 +604,27 @@ const make = Effect.gen(function* () {
   const upgrade = Effect.fnUntraced(function* (method: Method, input: string) {
     if (!parseReleaseVersion(input)) return yield* Effect.fail(new Error(`Invalid version: ${input}`))
     const version = input.trim().replace(/^v/, "")
+    if (method === "termux") {
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* flock.acquire("cli-upgrade", undefined, { timeoutMs: Duration.toMillis("15 minutes") })
+          yield* termuxInstall(version)
+        }),
+      ).pipe(
+        Effect.mapError((cause) =>
+          cause instanceof UpgradeError
+            ? cause
+            : new UpgradeError(
+                {
+                  title: "Could not prepare the Termux upgrade",
+                  detail: errorDetail(cause),
+                  retry: "Fix the issue above, then run /update again.",
+                },
+                { cause },
+              ),
+        ),
+      )
+    }
     const packageName =
       method === "winget"
         ? wingetPackage
@@ -494,7 +635,7 @@ const make = Effect.gen(function* () {
     if (installedPackage && packageName !== installedPackage && (method === "pnpm" || method === "yarn")) {
       return yield* Effect.fail(new Error(`Reinstall ${target} with ${method} to migrate from ${installedPackage}.`))
     }
-    const commands: Record<Exclude<Method, "bun" | "curl" | "brew" | "winget">, string[]> = {
+    const commands: Record<Exclude<Method, "bun" | "curl" | "brew" | "winget" | "termux">, string[]> = {
       // Keep the old package: uninstalling it can unlink the replacement command.
       npm: [
         npm,
