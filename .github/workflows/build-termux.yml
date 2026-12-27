@@ -81,7 +81,11 @@ jobs:
         run: |
           repo="${{ github.repository }}"
           files="dist-termux/opencode-android-arm64 dist-termux/opencode-android-arm64.sha256 dist-termux/BUILDINFO.json"
-          notes="Rolling Android arm64 (Termux) build of termux at ${GITHUB_SHA} (run ${GITHUB_RUN_NUMBER})."
+          notes="Rolling Android arm64 (Termux) build of termux at ${GITHUB_SHA} (run ${GITHUB_RUN_NUMBER}).
+
+          Install: curl -fL https://github.com/rifanasad/opencode/releases/download/termux-latest/opencode-android-arm64 -o opencode && chmod +x opencode
+          Checksum: https://github.com/rifanasad/opencode/releases/download/termux-latest/opencode-android-arm64.sha256
+          Docs: https://github.com/rifanasad/opencode/blob/termux/TERMUX.md"
           if gh release view termux-latest --repo "$repo" >/dev/null 2>&1; then
             gh release upload termux-latest $files --repo "$repo" --clobber
             gh release edit termux-latest --repo "$repo" --title "Termux build (latest)" --notes "$notes"

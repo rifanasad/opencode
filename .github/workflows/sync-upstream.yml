@@ -47,12 +47,33 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! git merge --no-edit upstream/dev; then
-            echo "::error::Merge conflict while merging upstream/dev into termux. Resolve the conflict locally; termux was not updated."
+          # Keep fork-owned mechanisms (DeepWork, Auto JB, fork updates) on
+          # conflicting hunks while still merging every non-conflicting
+          # upstream change.
+          if ! git merge --no-edit -X ours upstream/dev; then
+            echo "::error::Merge failed while merging upstream/dev into termux. termux was not updated."
             git merge --abort || true
             exit 1
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify custom mechanisms survived merge
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          test -f packages/core/src/plugin/skill/deepwork.md
+          test -f packages/tui/src/feature-plugins/system/auto-jb.tsx
+          test -f packages/tui/src/feature-plugins/system/auto-jb-state.ts
+          test -f scripts/build-termux.sh
+          test -f scripts/verify-termux.mjs
+          grep -q 'Skill.ID.make("deepwork")' packages/core/src/plugin/skill.ts
+          grep -q 'DEEPWORK_SKILL' packages/core/src/plugin/command.ts
+          grep -q 'AutoJb' packages/tui/src/plugin/builtins.ts
+          grep -q 'opencode.autojb' packages/tui/src/feature-plugins/system/auto-jb.tsx
+          grep -q 'rifanasad/opencode' packages/cli/src/services/updater.ts
+          grep -q 'termux-latest' packages/cli/src/services/updater.ts
+          grep -q 'termux' packages/cli/src/services/updater.ts
+          echo "Custom mechanisms preserved."
 
       - name: Push termux
         if: steps.merge.outputs.changed == 'true'
