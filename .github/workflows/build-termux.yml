@@ -31,8 +31,8 @@ jobs:
         timeout-minutes: 30
         run: bunx turbo typecheck:tsc --filter=@opencode/core --filter=@opencode/cli --filter=@opencode/tui --concurrency=3
 
-      - name: Core DeepWork tests
-        run: bun run test test/plugin/skill.test.ts test/plugin/command.test.ts
+      - name: Core DeepWork and Goal tests
+        run: bun run test test/plugin/skill.test.ts test/plugin/command.test.ts test/plugin/goal.test.ts
         working-directory: packages/core
 
       - name: CLI updater tests

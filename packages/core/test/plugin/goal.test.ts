@@ -897,6 +897,26 @@ describe("goal plugin", () => {
     }),
   )
 
+  it.live("accepts an objective longer than the old 4000 character entry limit", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      const objective = `Start. ${"Keep every detail. ".repeat(400)}END`
+      expect(objective.length).toBeGreaterThan(4_000)
+      const verdicts = reviewer('{"verdict":"done","reason":"Done."}')
+      yield* serve(verdicts.respond)
+
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: objective })
+      yield* sessions.wait(session.id)
+
+      expect(yield* goal(session.id)).toMatchObject({ objective, status: "complete" })
+      const kickoff = (yield* sessions.messages({ sessionID: session.id, order: "asc" })).find(
+        (message) => message.type === "synthetic" && message.metadata?.source === "goal",
+      )
+      expect(kickoff?.type === "synthetic" && kickoff.text).toContain(objective)
+    }),
+  )
+
   it.live("pauses, resumes and clears a goal through its subcommands", () =>
     Effect.gen(function* () {
       const session = yield* project()

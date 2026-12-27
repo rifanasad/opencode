@@ -20,7 +20,6 @@ import JUDGE from "./goal/judge.txt"
 import KICKOFF from "./goal/kickoff.txt"
 import REMINDER from "./goal/reminder.txt"
 
-export const MAX_OBJECTIVE = 4_000
 export const MAX_ROUNDS = 50
 export const MAX_STALLS = 3
 /** How long an active goal may sit idle, waiting on background work that never reports, before it pauses. */
@@ -473,10 +472,7 @@ export const Plugin = define({
               return yield* write(input.sessionID, undefined)
             }
 
-            if (text.length > MAX_OBJECTIVE)
-              return yield* Effect.fail(
-                new Error(`A goal objective is limited to ${MAX_OBJECTIVE} characters (got ${text.length}).`),
-              )
+            // termux fork: accept objectives of any length; no character cap on /goal input.
             const created: State = {
               id: crypto.randomUUID(),
               objective: text,

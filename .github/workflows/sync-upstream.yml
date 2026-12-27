@@ -73,6 +73,8 @@ jobs:
           grep -q 'rifanasad/opencode' packages/cli/src/services/updater.ts
           grep -q 'termux-latest' packages/cli/src/services/updater.ts
           grep -q 'termux' packages/cli/src/services/updater.ts
+          grep -q 'termux fork: accept objectives of any length' packages/core/src/plugin/goal.ts
+          ! grep -q 'MAX_OBJECTIVE' packages/core/src/plugin/goal.ts
           echo "Custom mechanisms preserved."
 
       - name: Push termux
