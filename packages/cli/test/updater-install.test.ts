@@ -803,7 +803,7 @@ if (typeof OPENCODE_CLI_NAME === "string" && OPENCODE_CLI_NAME === "opencode2-no
   )
 }
 
-const termuxUpdate = (meta: { version: string; sha256: string }, payload: Uint8Array) => (url: string) => {
+const termuxUpdate = (meta: { version: string; sha256: string }, payload: string) => (url: string) => {
   if (url.includes("/latest.json"))
     return Response.json({ version: meta.version, asset: "opencode-android-arm64", sha256: meta.sha256 })
   if (url.includes("/opencode-android-arm64")) return new Response(payload)
@@ -828,7 +828,7 @@ const withTermuxUpdate = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 it.live("termux updates from the fork release with sha256 verification and an atomic replace", () =>
   withTermuxUpdate(
     Effect.gen(function* () {
-      const payload = Buffer.from("updated-termux-binary")
+      const payload = "updated-termux-binary"
       const sha256 = createHash("sha256").update(payload).digest("hex")
       const version = "2.6.7-termux.2"
       const test = yield* fixture(
@@ -857,7 +857,7 @@ it.live("termux updates from the fork release with sha256 verification and an at
 it.live("termux updates refuse binaries that fail the published sha256", () =>
   withTermuxUpdate(
     Effect.gen(function* () {
-      const payload = Buffer.from("tampered-binary")
+      const payload = "tampered-binary"
       const version = "2.6.7-termux.3"
       const test = yield* fixture(
         () => ({}),
