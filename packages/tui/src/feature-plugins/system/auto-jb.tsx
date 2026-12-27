@@ -22,8 +22,6 @@ import {
   type AutoJbState,
 } from "./auto-jb-state"
 
-type ToastVariant = "info" | "success" | "warning" | "error"
-
 type Runtime = {
   readonly state: () => AutoJbState
   readonly saving: () => boolean
@@ -42,7 +40,6 @@ type ActionVariant = "primary" | "secondary" | "destructive"
 type PickerOption = { value: string; label: string; content: string; chars: number }
 
 const PICKER_ROWS = 9
-const NOTICE_TONE = { success: "success", info: "info", warning: "warning" } as const
 
 function previewText(content: string, limit = 76) {
   const compact = content.replace(/\s+/g, " ").trim()
