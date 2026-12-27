@@ -1166,6 +1166,8 @@ describe("SubagentTool reporting", () => {
 describe("SubagentJob cancellation", () => {
   it.live("interrupts the child only for an explicit cancel and preserves shutdown claims", () =>
     Effect.gen(function* () {
+      const mark = (label: string) => Effect.sync(() => process.stderr.write(`[cancel-debug] ${label}\n`))
+      yield* mark("start")
       const database = yield* Database.Service
       const scope = yield* Scope.make()
       const cancelStarted = yield* Deferred.make<void>()
@@ -1215,17 +1217,25 @@ describe("SubagentJob cancellation", () => {
         description: "review",
       })
 
+      yield* mark("before start cancel")
       yield* subagents.start(recovery("ses_job_cancel_parent", cancelChild))
+      yield* mark("after start cancel")
       yield* Deferred.await(cancelStarted)
+      yield* mark("after cancelStarted")
       yield* jobs.cancel(cancelChild)
+      yield* mark("after jobs.cancel")
       expect(interrupted.has(cancelChild)).toBe(true)
       expect(interrupts).toEqual([cancelChild])
       expect(claimed.has(cancelChild)).toBe(false)
 
       // A server shutdown interrupts the job fiber but must not release the child's claim.
+      yield* mark("before start shutdown")
       yield* subagents.start(recovery("ses_job_shutdown_parent", shutdownChild))
+      yield* mark("after start shutdown")
       yield* Deferred.await(shutdownStarted)
+      yield* mark("after shutdownStarted")
       yield* Scope.close(scope, Exit.void)
+      yield* mark("after Scope.close")
       expect(interrupted.has(shutdownChild)).toBe(true)
       expect(interrupts).toEqual([cancelChild])
       expect(claimed.has(shutdownChild)).toBe(true)
