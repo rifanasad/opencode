@@ -1,0 +1,25 @@
+name: probe-android
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Probe compile target
+        run: |
+          mkdir -p /tmp/probe && cd /tmp/probe
+          printf 'console.log("hi", process.platform, process.arch)\n' > t.ts
+          echo "--- bun version ---"; bun --version
+          echo "--- try bun-android-arm64 ---"
+          bun build --compile --target=bun-android-arm64 ./t.ts --outfile t-android 2>&1 | tail -8 || true
+          file t-android 2>/dev/null || echo "no t-android"
+          ks=$(stat -c%s t-android 2>/dev/null || echo 0); echo "size=$ks"
+          echo "--- try with BUN_COMPILE_RELEASE ---"
+          BUN_COMPILE_RELEASE=1.4.5 bun build --compile --target=bun-android-arm64 ./t.ts --outfile t-android2 2>&1 | tail -8 || true
+          file t-android2 2>/dev/null || echo "no t-android2"
+          echo "--- try bun-linux-aarch64-android ---"
+          bun build --compile --target=bun-linux-aarch64-android ./t.ts --outfile t3 2>&1 | tail -8 || true
+          file t3 2>/dev/null || echo "no t3"
