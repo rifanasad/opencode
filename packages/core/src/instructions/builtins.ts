@@ -1,5 +1,6 @@
 export * as InstructionBuiltIns from "./builtins.js"
 
+import path from "path"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, DateTime, Effect, Layer, Schema } from "effect"
 import { Global } from "@opencode/util/global"
@@ -60,12 +61,14 @@ const layer = Layer.effect(
             Instructions.make({
               key: Instructions.Key.make("core/temp-dir"),
               codec: Schema.toCodecJson(Schema.String),
-              read: Effect.succeed(input?.cwd?.machine ? Instructions.removed : global.tmp),
+              read: Effect.succeed(
+                input?.cwd?.machine ? Instructions.removed : scratchDirectory(global.tmp, location),
+              ),
               render: {
                 initial: preferTemporary,
-                changed: (_previous, path) => preferTemporary(path),
-                removed: (path) =>
-                  `The server temporary directory ${path} no longer applies while running on another machine.`,
+                changed: (_previous, dir) => preferTemporary(dir),
+                removed: (dir) =>
+                  `The server temporary directory ${dir} no longer applies while running on another machine.`,
               },
             }),
           ]),
@@ -105,7 +108,17 @@ function environment(
 
 const box = (lines: ReadonlyArray<string>) => ["<env>", ...lines, "</env>"].join("\n")
 
-const preferTemporary = (path: string) =>
-  `Prefer ${path} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`
+/**
+ * A per-project scratch directory under the shared temp root, named by the project directory so
+ * parallel work on different repositories never mixes. The write tool creates missing parent
+ * directories on demand, so this need not exist until the agent first writes there.
+ */
+function scratchDirectory(tmp: string, location: Location.Interface) {
+  const name = path.basename(location.project.directory)
+  return name.length > 0 ? path.join(tmp, name) : tmp
+}
+
+const preferTemporary = (dir: string) =>
+  `Prefer ${dir} for temporary files in this project. It is scoped per project so scratch from different projects never mixes; do not scatter temporary files in /tmp or the shared temp root.`
 
 export const node = makeLocationNode({ service: Service, layer, deps: [Global.node, Location.node] })

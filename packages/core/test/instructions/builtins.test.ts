@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import os from "os"
+import path from "path"
 import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -16,6 +17,8 @@ const directory = AbsolutePath.make(FSUtil.resolve("/repo/packages/core"))
 const projectDirectory = AbsolutePath.make(FSUtil.resolve("/repo"))
 const timestamp = Date.parse("2026-06-03T12:00:00.000Z")
 const temporary = os.tmpdir()
+// Mirrors InstructionBuiltIns.scratchDirectory: the temp root joined with the project directory's name.
+const projectScratch = path.join(temporary, path.basename(projectDirectory))
 const localDate = (time: number) => new Date(time).toDateString()
 const locationLayer = Layer.succeed(
   Location.Service,
@@ -52,7 +55,7 @@ describe("InstructionBuiltIns", () => {
           `  Platform: ${process.platform}`,
           "</env>",
           "",
-          `Prefer ${temporary} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+          `Prefer ${projectScratch} for temporary files in this project. It is scoped per project so scratch from different projects never mixes; do not scatter temporary files in /tmp or the shared temp root.`,
         ].join("\n"),
       )
     }),
@@ -68,7 +71,7 @@ describe("InstructionBuiltIns", () => {
       expect(remote.text).not.toContain(temporary)
 
       const local = yield* readInitial(yield* context.load())
-      expect(local.values["core/temp-dir"]).toBe(temporary)
+      expect(local.values["core/temp-dir"]).toBe(projectScratch)
 
       const movedToRemote = yield* readUpdate(
         yield* context.load({ cwd: { path: "gpu:/work/app", machine: "gpu" } }),
@@ -76,13 +79,13 @@ describe("InstructionBuiltIns", () => {
       )
       expect(movedToRemote.values["core/temp-dir"]).toBeUndefined()
       expect(movedToRemote.text).toContain(
-        `The server temporary directory ${temporary} no longer applies while running on another machine.`,
+        `The server temporary directory ${projectScratch} no longer applies while running on another machine.`,
       )
 
       const movedBack = yield* readUpdate(yield* context.load(), movedToRemote)
-      expect(movedBack.values["core/temp-dir"]).toBe(temporary)
+      expect(movedBack.values["core/temp-dir"]).toBe(projectScratch)
       expect(movedBack.text).toContain(
-        `Prefer ${temporary} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+        `Prefer ${projectScratch} for temporary files in this project. It is scoped per project so scratch from different projects never mixes; do not scatter temporary files in /tmp or the shared temp root.`,
       )
     }),
   )
