@@ -1181,7 +1181,10 @@ describe("SubagentJob cancellation", () => {
         active: Effect.succeed(new Set<Session.ID>()),
         isActive: () => Effect.succeed(false),
         resume: (sessionID) =>
-          Effect.sync(() => claimed.add(sessionID)).pipe(
+          Effect.sync(() => {
+            claimed.add(sessionID)
+            process.stderr.write(`[cancel-debug] fake resume ${sessionID}\n`)
+          }).pipe(
             Effect.andThen(
               sessionID === cancelChild
                 ? Deferred.succeed(cancelStarted, undefined)
@@ -1220,6 +1223,10 @@ describe("SubagentJob cancellation", () => {
       yield* mark("before start cancel")
       yield* subagents.start(recovery("ses_job_cancel_parent", cancelChild))
       yield* mark("after start cancel")
+      yield* Effect.sleep("100 millis")
+      yield* Effect.flatMap(jobs.get(cancelChild), (info) =>
+        mark(`after sleep job status=${info?.status} output=${String(info?.output)}`),
+      )
       yield* Deferred.await(cancelStarted)
       yield* mark("after cancelStarted")
       yield* jobs.cancel(cancelChild)
