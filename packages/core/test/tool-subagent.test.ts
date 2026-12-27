@@ -308,9 +308,11 @@ it.effect("shows recent and OpenCode free-tier models for subagent selection", (
           }),
         ),
       )
-      yield* registerToolPlugin(SubagentTool.Plugin, {
-        session: { hook: (name, callback, options) => hooks.register("session", name, callback, options) },
-      })
+      yield* registerToolPlugin(
+        SubagentTool.Plugin,
+        { session: { hook: (name, callback, options) => hooks.register("session", name, callback, options) } },
+        (name, callback) => hooks.register("tool", name, callback),
+      )
       const event = yield* hooks.trigger("session", "context", {
         sessionID: Session.ID.make("ses_subagent_model_choices"),
         agent: toolIdentity.agent,
