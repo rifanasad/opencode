@@ -630,9 +630,11 @@ export function Prompt(props: PromptProps) {
         palette: undefined,
         enabled: status() === "running",
         run: () => {
+          // Let the session route's command handle the key when the prompt can't act on it,
+          // such as after clicking the background hint moves focus to the transcript.
+          if (!input.focused) return false
           if (auto()?.visible) return
-          if (!input.focused) return
-          if (!props.sessionID) return
+          if (!props.sessionID) return false
 
           void client.api.session.background({
             sessionID: props.sessionID,
