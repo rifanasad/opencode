@@ -2,7 +2,8 @@ name: sync-upstream
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Offset from :00 because GitHub documents start-of-hour load can delay or drop runs.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 concurrency:
