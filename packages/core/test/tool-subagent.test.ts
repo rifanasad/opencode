@@ -1166,8 +1166,6 @@ describe("SubagentTool reporting", () => {
 describe("SubagentJob cancellation", () => {
   it.live("interrupts the child only for an explicit cancel and preserves shutdown claims", () =>
     Effect.gen(function* () {
-      const mark = (label: string) => Effect.sync(() => process.stderr.write(`[cancel-debug] ${label}\n`))
-      yield* mark("start")
       const database = yield* Database.Service
       const scope = yield* Scope.make()
       const cancelStarted = yield* Deferred.make<void>()
@@ -1181,10 +1179,7 @@ describe("SubagentJob cancellation", () => {
         active: Effect.succeed(new Set<Session.ID>()),
         isActive: () => Effect.succeed(false),
         resume: (sessionID) =>
-          Effect.sync(() => {
-            claimed.add(sessionID)
-            process.stderr.write(`[cancel-debug] fake resume ${sessionID}\n`)
-          }).pipe(
+          Effect.sync(() => claimed.add(sessionID)).pipe(
             Effect.andThen(
               sessionID === cancelChild
                 ? Deferred.succeed(cancelStarted, undefined)
@@ -1205,7 +1200,7 @@ describe("SubagentJob cancellation", () => {
       })
       const jobs = yield* Job.make.pipe(Scope.provide(scope), Effect.provideService(Database.Service, database))
       const context = yield* Layer.buildWithScope(
-        SubagentJob.layer.pipe(
+        Layer.fresh(SubagentJob.layer).pipe(
           Layer.provide(Layer.succeed(SessionExecution.Service, execution)),
           Layer.provide(Layer.succeed(Job.Service, jobs)),
         ),
@@ -1220,29 +1215,17 @@ describe("SubagentJob cancellation", () => {
         description: "review",
       })
 
-      yield* mark("before start cancel")
       yield* subagents.start(recovery("ses_job_cancel_parent", cancelChild))
-      yield* mark("after start cancel")
-      yield* Effect.sleep("100 millis")
-      yield* Effect.flatMap(jobs.get(cancelChild), (info) =>
-        mark(`after sleep job status=${info?.status} output=${String(info?.output)}`),
-      )
       yield* Deferred.await(cancelStarted)
-      yield* mark("after cancelStarted")
       yield* jobs.cancel(cancelChild)
-      yield* mark("after jobs.cancel")
       expect(interrupted.has(cancelChild)).toBe(true)
       expect(interrupts).toEqual([cancelChild])
       expect(claimed.has(cancelChild)).toBe(false)
 
       // A server shutdown interrupts the job fiber but must not release the child's claim.
-      yield* mark("before start shutdown")
       yield* subagents.start(recovery("ses_job_shutdown_parent", shutdownChild))
-      yield* mark("after start shutdown")
       yield* Deferred.await(shutdownStarted)
-      yield* mark("after shutdownStarted")
       yield* Scope.close(scope, Exit.void)
-      yield* mark("after Scope.close")
       expect(interrupted.has(shutdownChild)).toBe(true)
       expect(interrupts).toEqual([cancelChild])
       expect(claimed.has(shutdownChild)).toBe(true)
