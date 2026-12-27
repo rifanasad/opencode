@@ -2,8 +2,10 @@ name: sync-upstream
 
 on:
   schedule:
-    # Offset from :00 because GitHub documents start-of-hour load can delay or drop runs.
-    - cron: "7,22,37,52 * * * *"
+    # Every 3 hours, off the top of the hour (GitHub load peaks at :00 and can drop runs).
+    # Calibrated to upstream/dev activity: ~2-3 commits/hour in bursts with multi-hour quiet
+    # gaps, so a fork does not need 15-minute syncs.
+    - cron: "17 */3 * * *"
   workflow_dispatch:
 
 concurrency:
