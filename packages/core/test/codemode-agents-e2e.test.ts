@@ -44,6 +44,7 @@ import { VideoID } from "@opencode/schema/generate"
 import { CallID } from "@opencode/schema/tool"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Ref, Result, Schema, Stream } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
@@ -79,6 +80,8 @@ const pluginSupervisor = (captured: Ref.Ref<CodeModeAgents.Implementation | unde
       Environment.node,
       FileAccess.node,
       Flag.node,
+      FSUtil.node,
+      Global.node,
       Job.node,
       Location.node,
       Model.node,

@@ -43,6 +43,7 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Ref, Schedule, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
@@ -70,6 +71,8 @@ const pluginSupervisor = makeLocationNode({
     Environment.node,
     FileAccess.node,
     Flag.node,
+    FSUtil.node,
+    Global.node,
     Job.node,
     Location.node,
     Model.node,
