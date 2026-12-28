@@ -13,6 +13,7 @@ import {
   type AutoJbState,
 } from "../../src/feature-plugins/system/auto-jb-state"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
+import { ToastProvider } from "../../src/ui/toast"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
@@ -64,14 +65,16 @@ test("auto jb pill toggles and dialog shows the jail prompts", async () => {
         <ConfigProvider config={createTuiResolvedConfig()}>
           <ThemeProvider mode="dark" source={emptyThemeSource}>
             <Keymap.Provider>
-              <DialogProvider>
-                <Harness
-                  base={base}
-                  onReady={(value) => {
-                    runtime = value
-                  }}
-                />
-              </DialogProvider>
+              <ToastProvider>
+                <DialogProvider>
+                  <Harness
+                    base={base}
+                    onReady={(value) => {
+                      runtime = value
+                    }}
+                  />
+                </DialogProvider>
+              </ToastProvider>
             </Keymap.Provider>
           </ThemeProvider>
         </ConfigProvider>
