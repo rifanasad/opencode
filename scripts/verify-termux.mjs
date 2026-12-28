@@ -44,7 +44,7 @@ const markers = [
   ["OpenTUI embedded native library", "libopentui-"],
   ["Auto JB shared config file", "arcode-auto-jb.json"],
   ["Auto JB TUI plugin id", "opencode.autojb"],
-  ["Auto JB TUI dialog", "Save as preset"],
+  ["Auto JB TUI dialog", "Replaces workspace AGENTS.md while on"],
   ["DeepWork built-in skill path", "skill://deepwork/SKILL.md"],
   ["DeepWork progress file", ".deepwork/runs/<RUN_ID>/PROGRESS.md"],
   ["Fork update repository", "rifanasad/opencode"],
