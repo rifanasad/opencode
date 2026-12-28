@@ -51,6 +51,10 @@ jobs:
         run: bun test --timeout 30000 test/feature-plugins/auto-jb.test.ts test/feature-plugins/auto-jb-ui.test.tsx test/session-background-hint.test.tsx
         working-directory: packages/tui
 
+      - name: TUI update tests
+        run: bun test --timeout 30000 test/component/dialog-update.test.tsx test/update-auto-restart.test.tsx
+        working-directory: packages/tui
+
   build:
     name: build android-arm64
     needs: verify

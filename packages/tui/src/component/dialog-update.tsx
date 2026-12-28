@@ -1,8 +1,10 @@
-import { createEffect, createMemo, createResource, createSignal, Match, onCleanup, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js"
+import { useConfig } from "../config"
 import { Keymap } from "../context/keymap"
 import { useTheme } from "../context/theme"
 import type { UpdateState } from "../context/update-notification"
 import { DialogButtons, DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
+import { useToast } from "../ui/toast"
 import { errorMessage } from "../util/error"
 import { Spinner } from "./spinner"
 
@@ -13,16 +15,21 @@ export function DialogUpdate(props: {
   install: () => Promise<void>
   restart: () => void
 }) {
+  const config = useConfig()
+  const toast = useToast()
   const dialog = useDialog()
   const theme = useTheme().surface("dialog")
   const [error, setError] = createSignal<string>()
   const [active, setActive] = createSignal(0)
+  const [saving, setSaving] = createSignal(false)
   const controller = new AbortController()
   onCleanup(() => controller.abort())
 
+  const autoUpdate = () => config.data.update === "auto"
+
   dialog.setCentered(true)
 
-  const [check] = createResource(
+  const [check, { refetch }] = createResource(
     () => props.check,
     (check) =>
       check(controller.signal).catch((error) => {
@@ -30,6 +37,21 @@ export function DialogUpdate(props: {
         return undefined
       }),
   )
+  const toggleAutoUpdate = () => {
+    if (saving()) return
+    const next = !autoUpdate()
+    setSaving(true)
+    void config
+      .update((draft) => {
+        draft.update = next ? "auto" : "notify"
+      })
+      .then(() => {
+        // Enabling auto update checks right away when no result is known yet.
+        if (next && props.check && !check.loading) void refetch()
+      })
+      .catch(toast.error)
+      .finally(() => setSaving(false))
+  }
   const state = createMemo(() => {
     const message = error()
     if (message) return { type: "check-failed" as const, message }
@@ -51,6 +73,10 @@ export function DialogUpdate(props: {
           : undefined
     return [
       {
+        label: autoUpdate() ? "Auto update: On" : "Auto update: Off",
+        run: toggleAutoUpdate,
+      },
+      {
         label: "Skip",
         run: () => {
           props.skip()
@@ -61,7 +87,11 @@ export function DialogUpdate(props: {
     ]
   })
 
-  createEffect(() => setActive(Math.max(0, buttons().length - 1)))
+  // Only follow the update state, not the toggle label change, so flipping auto update keeps focus on it.
+  createEffect(() => {
+    state().type
+    setActive(Math.max(0, untrack(() => buttons().length) - 1))
+  })
 
   const move = (step: number) => {
     const count = buttons().length
@@ -109,8 +139,10 @@ export function DialogUpdate(props: {
               <Spinner shimmer={theme.text.base}>Checking for updates…</Spinner>
             </Match>
             <Match when={current.type === "available"}>
-              <text fg={theme.text.muted}>
-                An update is available. After installing, you'll be prompted to restart OpenCode.
+              <text fg={theme.text.muted} wrapMode="word">
+                {autoUpdate()
+                  ? "An update is available. It installs automatically and restarts OpenCode."
+                  : "An update is available. After installing, use Restart to relaunch with the new version."}
               </text>
             </Match>
             <Match when={current.type === "installing"}>
@@ -120,7 +152,9 @@ export function DialogUpdate(props: {
             </Match>
             <Match when={current.type === "installed"}>
               <text fg={theme.text.muted} wrapMode="word">
-                Update successful! Restart closes OpenCode, then run opencode to use the new version.
+                {autoUpdate()
+                  ? "Update successful! OpenCode is restarting with the new version."
+                  : "Update successful! Restart relaunches OpenCode with the new version."}
               </text>
             </Match>
             <Match when={current.type === "current"}>
@@ -139,6 +173,11 @@ export function DialogUpdate(props: {
           </Switch>
         )}
       </Show>
+      <text fg={theme.text.muted} wrapMode="word">
+        {autoUpdate()
+          ? "Auto update: new versions install and restart OpenCode automatically."
+          : "Auto update off: new versions wait for you to install them."}
+      </text>
     </DialogLayout>
   )
 }

@@ -227,7 +227,8 @@ const make = Effect.gen(function* () {
   const npm = prefixNpm ?? "npm"
 
   const readPolicy = Effect.fnUntraced(function* () {
-    const values = yield* Effect.forEach(["config.json", "opencode.json", "opencode.jsonc"], (name) =>
+    // `cli.json` is written by the TUI settings (including the /update toggle); later files win.
+    const values = yield* Effect.forEach(["config.json", "opencode.json", "opencode.jsonc", "cli.json"], (name) =>
       fs.readFileString(path.join(global.config, name)).pipe(
         Effect.map(decodePolicy),
         Effect.orElseSucceed(() => undefined),

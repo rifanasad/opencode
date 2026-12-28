@@ -18,6 +18,7 @@ import { EffectFlock } from "@opencode/util/effect-flock"
 import { Heap } from "./heap"
 import { CpuProfile } from "./cpu-profile"
 import { ShutdownDeadline } from "./shutdown-deadline"
+import { consumeRelaunch, relaunch } from "./util/process"
 
 // Keep requests to the local service off any proxy. Bun reads lowercase `no_proxy` alone whenever it is set, so both
 // spellings get the same merged list.
@@ -202,6 +203,12 @@ Effect.gen(function* () {
     disableErrorReporting: true,
     teardown: (exit) =>
       defaultTeardown(exit, (code) => {
+        if (consumeRelaunch()) {
+          try {
+            if (relaunch()) return
+          } catch {}
+          process.stderr.write("Restart OpenCode to use the new version.\n")
+        }
         // Commands report failures through process.exitCode.
         const status = code === 0 ? (process.exitCode ?? 0) : code === 130 && terminated ? 143 : code
         // process.exit drops output still queued for a pipe; ending the streams waits for it.

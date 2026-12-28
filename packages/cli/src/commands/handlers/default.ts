@@ -16,6 +16,7 @@ import { Service } from "@opencode/client/effect/service"
 import { OpenCode } from "@opencode/client/promise"
 import { findSession } from "../../session-target"
 import { errorMessage } from "../../util/error"
+import { requestRelaunch } from "../../util/process"
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
@@ -109,7 +110,7 @@ export default Runtime.handler(Commands, (input) =>
     const service = server.service
     const channel = process.env.OPENCODE_TUI_CHANNEL ?? OPENCODE_CHANNEL
     const { run } = yield* Effect.promise(() => import("@opencode/tui"))
-    yield* run({
+    const result = yield* run({
       app: {
         name: process.env.OPENCODE_CLIENT ?? OPENCODE_ARTIFACT,
         version: OPENCODE_VERSION,
@@ -174,5 +175,6 @@ export default Runtime.handler(Commands, (input) =>
         runFork(effect)
       },
     }).pipe(Effect.provide(LayerNode.compile(Global.node)))
+    if (result?.restart) requestRelaunch()
   }),
 )

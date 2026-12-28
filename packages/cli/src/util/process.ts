@@ -10,6 +10,33 @@ export function selfCommand() {
   return [process.execPath, entrypoint]
 }
 
+let relaunchRequested = false
+
+/** Ask the CLI teardown to replace this process after all resources are released. */
+export function requestRelaunch() {
+  relaunchRequested = true
+}
+
+export function consumeRelaunch() {
+  const requested = relaunchRequested
+  relaunchRequested = false
+  return requested
+}
+
+/** Replace this process with a fresh CLI invocation, keeping its arguments and terminal. */
+export function relaunch() {
+  const command = selfCommand()
+  const [file] = command
+  if (!file) throw new Error("Failed to resolve CLI entrypoint")
+  const args = [...command, ...process.argv.slice(command.length === 1 ? 1 : 2)]
+  const execve = (process as typeof process & {
+    execve?: (file: string, args: string[], env: NodeJS.ProcessEnv) => never
+  }).execve
+  if (typeof execve !== "function") return false
+  execve(file, args, process.env)
+  return true
+}
+
 function nodeFlags() {
   return process.execArgv.flatMap((arg, index, args) => {
     if (index > 0 && args[index - 1] === "--conditions") return []

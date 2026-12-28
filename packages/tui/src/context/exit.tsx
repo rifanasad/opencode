@@ -1,6 +1,8 @@
 import { createSimpleContext } from "./helper"
 
-export type Exit = (reason?: unknown) => void
+export type ExitOptions = { readonly restart?: boolean }
+
+export type Exit = (reason?: unknown, options?: ExitOptions) => void
 
 export const { use: useExit, provider: ExitProvider } = createSimpleContext({
   name: "Exit",

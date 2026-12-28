@@ -3,7 +3,7 @@ import { testRender } from "@opentui/solid"
 import { expect, test } from "bun:test"
 import { createSignal, onCleanup } from "solid-js"
 import { DialogUpdate } from "../../src/component/dialog-update"
-import { ConfigProvider } from "../../src/config"
+import { ConfigProvider, type Info as ConfigInfo, type Interface as ConfigInterface } from "../../src/config"
 import type { UpdateState } from "../../src/context/update-notification"
 import { Keymap } from "../../src/context/keymap"
 import { ThemeProvider } from "../../src/context/theme"
@@ -109,3 +109,56 @@ function ModalUpdate(props: Parameters<typeof DialogUpdate>[0]) {
   onCleanup(Keymap.use().mode.push("modal"))
   return <DialogUpdate {...props} />
 }
+
+test("auto update toggle persists to config as update policy", async () => {
+  await using temporary = await tmpdir()
+  let stored: ConfigInfo = {}
+  const service: ConfigInterface = {
+    get: async () => stored,
+    update: async (update) => {
+      const next = structuredClone(stored)
+      update(next)
+      stored = next
+      return next
+    },
+  }
+  const [state] = createSignal<UpdateState>({ type: "available", version: "2.0.0" })
+  const app = await testRender(
+    () => (
+      <TestTuiContexts directory={temporary.path} paths={{ state: temporary.path }}>
+        <ConfigProvider config={createTuiResolvedConfig()} service={service}>
+          <ThemeProvider mode="dark" source={emptyThemeSource}>
+            <Keymap.Provider>
+              <ToastProvider>
+                <DialogProvider>
+                  <ModalUpdate
+                    state={state}
+                    skip={() => {}}
+                    install={async () => {}}
+                    restart={() => {}}
+                  />
+                </DialogProvider>
+              </ToastProvider>
+            </Keymap.Provider>
+          </ThemeProvider>
+        </ConfigProvider>
+      </TestTuiContexts>
+    ),
+    { width: 80, height: 24, kittyKeyboard: true },
+  )
+
+  try {
+    app.renderer.start()
+    await app.waitForFrame((frame) => frame.includes("Auto update: Off") && frame.includes("Update available"))
+    app.mockInput.pressArrow("left")
+    app.mockInput.pressArrow("left")
+    app.mockInput.pressEnter()
+    await app.waitFor(() => stored.update === "auto")
+    await app.waitForFrame((frame) => frame.includes("Auto update: On"))
+    app.mockInput.pressEnter()
+    await app.waitFor(() => stored.update === "notify")
+    await app.waitForFrame((frame) => frame.includes("Auto update: Off"))
+  } finally {
+    app.renderer.destroy()
+  }
+})

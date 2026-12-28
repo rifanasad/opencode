@@ -1,4 +1,5 @@
-import { createSignal, onCleanup, onMount } from "solid-js"
+import { createEffect, createSignal, onCleanup, onMount } from "solid-js"
+import { useConfig } from "../config"
 import { createSimpleContext } from "./helper"
 import { useLog } from "./log"
 import { useStorage } from "./storage"
@@ -29,6 +30,7 @@ export type UpdateSource = {
 export const { use: useUpdateNotification, provider: UpdateNotificationProvider } = createSimpleContext({
   name: "UpdateNotification",
   init: (props: { updater?: UpdateSource }) => {
+    const config = useConfig()
     const event = useEvent()
     const exit = useExit()
     const epilogue = useEpilogue()
@@ -39,12 +41,22 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
     const [notifications, markNotification] = useStorage().store<{ versions: string[] }>("update-notifications", {
       initial: { versions: [] },
     })
+    let restarting = false
+
+    const autoRestart = (version: string) => {
+      if (restarting || config.data.update !== "auto") return
+      restarting = true
+      epilogue.updatedVersion(version)
+      exit(undefined, { restart: true })
+    }
 
     const notify = (notice: Notice) => {
       if (!props.updater) return
       // Every way out of the TUI after a local install tells the user to start the new version.
-      if (notice.type === "installed" && !(notice.source === "server" && notice.remote))
+      if (notice.type === "installed" && !(notice.source === "server" && notice.remote)) {
         epilogue.updatedVersion(notice.version)
+        autoRestart(notice.version)
+      }
       if (
         notifications.versions.includes(`${notice.source}:${notice.version}`) ||
         (notice.source === "client" && notifications.versions.includes(notice.version))
@@ -75,6 +87,7 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
         () => {
           epilogue.updatedVersion(current.version)
           setState({ type: "installed", version: current.version })
+          autoRestart(current.version)
         },
         (error) => setState({ type: "failed", message: errorMessage(error) }),
       )
@@ -92,15 +105,27 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
         })
       if (signal.aborted) return
       if (result?.type === "unavailable") return result.message
-      if (result?.type === "installed") epilogue.updatedVersion(result.version)
+      if (result?.type === "installed") {
+        epilogue.updatedVersion(result.version)
+        autoRestart(result.version)
+      }
       setState(result)
     }
 
     const restart = () => {
       const current = state()
       if (current?.type !== "installed") return
-      exit()
+      exit(undefined, { restart: true })
     }
+
+    // Turning auto update on while a version is available installs it right away;
+    // once it is installed, the same setting restarts OpenCode into the new version.
+    createEffect(() => {
+      if (config.data.update !== "auto") return
+      const current = state()
+      if (current?.type === "available") void install()
+      else if (current?.type === "installed") autoRestart(current.version)
+    })
 
     const open = (origin: "manual" | "notification") => {
       if (!props.updater) return

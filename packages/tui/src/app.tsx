@@ -108,7 +108,7 @@ import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/k
 
 import { DialogVariant } from "./component/dialog-variant"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
-import { cliErrorMessage, errorFormat } from "./util/error"
+import { cliErrorMessage, errorFormat, errorMessage } from "./util/error"
 import { AttentionProvider } from "./context/attention"
 import { StorageProvider, useStorage } from "./context/storage"
 import { SessionTerminalsProvider } from "./context/session-terminals"
@@ -253,6 +253,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
     session: undefined as SessionEpilogue | undefined,
     updatedVersion: undefined as string | undefined,
     reason: undefined as unknown,
+    restart: false,
   }
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
@@ -330,9 +331,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           return (
             <LogProvider log={log}>
               <ExitProvider
-                exit={(reason) => {
+                exit={(reason, options) => {
                   if (renderer.isDestroyed) return
                   exit.reason = reason
+                  exit.restart = options?.restart === true
                   destroyRenderer(renderer)
                 }}
               >
@@ -482,15 +484,17 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }
       })
       yield* shutdown.await
-      return { session: exit.session, updatedVersion: exit.updatedVersion, reason: exit.reason }
+      return { session: exit.session, updatedVersion: exit.updatedVersion, reason: exit.reason, restart: exit.restart }
     }),
   )
   yield* Effect.sync(() => {
+    if (result.restart) return
     if (result.reason !== undefined)
       process.stderr.write((cliErrorMessage(result.reason) ?? errorFormat(result.reason)) + "\n")
     const text = epilogue({ session: result.session, updatedVersion: result.updatedVersion })
     if (text) process.stdout.write(text + "\n")
   })
+  return { restart: result.restart }
 })
 
 function App() {
@@ -876,6 +880,38 @@ function App() {
           if (agent) local.agent.set(agent.id)
           if (model) local.model.set(model)
           dialog.clear()
+        },
+      },
+      {
+        name: "session.reset",
+        title: "Reset session",
+        category: "Session",
+        slash: { name: "reset" },
+        run: async () => {
+          const model = local.model.current()
+          const agent = local.agent.current()
+          const sessionID = route.data.type === "session" ? route.data.sessionID : undefined
+          const current = sessionID ? (data.session.get(sessionID)?.location ?? location.ref) : undefined
+          route.navigate({
+            type: "home",
+            location: newSessionLocation(
+              config.data.session.new_location,
+              data.location.default().directory,
+              current,
+              location.error?.location,
+            ),
+          })
+          if (agent) local.agent.set(agent.id)
+          if (model) local.model.set(model)
+          dialog.clear()
+          if (!sessionID) return
+          await client.api.session.remove({ sessionID }).catch((error) => {
+            toast.show({
+              variant: "error",
+              title: "Failed to reset session",
+              message: `Failed to delete session: ${errorMessage(error)}`,
+            })
+          })
         },
       },
       {
