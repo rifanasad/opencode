@@ -2,6 +2,11 @@
   Built-in skill. Name and description are registered in code at
   packages/core/src/plugin/skill.ts. The /deepwork command in
   packages/core/src/plugin/command.ts attaches this skill to its prompt.
+
+  Provenance: derived from https://github.com/alvinunreal/oh-my-opencode-slim,
+  then modified by this fork ("kekuatan kosmik"): run kickoff writes
+  .deepwork/runs/<RUN_ID>/PROGRESS.md, modes objective/resume/status/review,
+  and our own adjustments. Preserve these during upstream sync.
 -->
 
 # DeepWork
