@@ -1,5 +1,6 @@
 export * as SessionProjectFallback from "./project-fallback.js"
 
+import { Message, TextPart, ToolCallPart } from "@opencode/ai/effect"
 import type { FileAttachment } from "@opencode/schema/prompt"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
@@ -24,7 +25,9 @@ import type { ReadTool } from "../tool/plugin/read.js"
 import type { ShellTool } from "../tool/plugin/shell.js"
 import type { WriteTool } from "../tool/plugin/write.js"
 import type { SessionHookMessage } from "./hook-message.js"
+import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
+import type { SessionStored } from "./stored.js"
 
 const CACHE_CAPACITY = 512
 const SESSION_CACHE_CAPACITY = 256
@@ -74,6 +77,7 @@ interface TurnCandidates {
 
 interface CacheEntry {
   readonly id: Project.ID | null
+  readonly directory: string | null
   readonly cacheable: boolean
 }
 
@@ -85,13 +89,24 @@ interface SessionCursor {
   readonly currentTurnHasPrimary: boolean
 }
 
-const miss = (cacheable: boolean): CacheEntry => ({ id: null, cacheable })
-const hit = (id: Project.ID): CacheEntry => ({ id, cacheable: true })
+interface ActiveCursor {
+  readonly messageCount: number
+  readonly headKey: string
+  readonly tailKey: string
+  readonly resolved: string | null
+  readonly currentTurnHasPrimary: boolean
+}
+
+const miss = (cacheable: boolean, directory: string | null = null): CacheEntry => ({ id: null, directory, cacheable })
+const hit = (id: Project.ID, directory: string | null = null): CacheEntry => ({ id, directory, cacheable: true })
 
 // Structured file:// attachments recorded by SessionModelRequest.replay without altering RequestMessage shape.
 const messageAttachments = new WeakMap<object, ReadonlyArray<Candidate>>()
 
-export const attachFiles = (message: object, files: ReadonlyArray<FileAttachment>) => {
+/** Minimal shape shared by `FileAttachment` and `SessionStored.FileRef`; only `source` and `mime` are used. */
+type FileLike = { readonly source: FileAttachment["source"]; readonly mime: string }
+
+export const attachFiles = (message: object, files: ReadonlyArray<FileLike>) => {
   const candidates: Array<Candidate> = []
   for (let index = files.length - 1; index >= 0; index--) {
     const file = files[index]!
@@ -271,13 +286,13 @@ const remoteGitProject = Effect.fnUntraced(function* (environment: Environment.I
   if (Option.isNone(remote)) return miss(false)
   if (remote.value.exitCode === 0) {
     const id = Project.remoteID(remote.value.stdout)
-    if (id) return hit(id)
+    if (id) return hit(id, directory)
   }
-  if (remote.value.exitCode === 128) return miss(true)
+  if (remote.value.exitCode === 128) return miss(true, directory)
 
   const common = yield* runRemoteGit(environment, directory, ["rev-parse", "--git-common-dir"])
   if (Option.isNone(common)) return miss(false)
-  if (common.value.exitCode === 128) return miss(true)
+  if (common.value.exitCode === 128) return miss(true, directory)
   if (common.value.exitCode === 0) {
     const rawCommon = common.value.stdout.trim()
     if (rawCommon) {
@@ -288,20 +303,25 @@ const remoteGitProject = Effect.fnUntraced(function* (environment: Environment.I
         Effect.map(Option.getOrUndefined),
         Effect.catchCause(() => Effect.succeed(undefined)),
       )
-      if (cached) return hit(cached)
+      if (cached) return hit(cached, directory)
     }
   }
 
   const roots = yield* runRemoteGit(environment, directory, ["rev-list", "--max-parents=0", "HEAD"])
   if (Option.isNone(roots)) return miss(false)
-  if (roots.value.exitCode !== 0) return miss(true)
+  if (roots.value.exitCode !== 0) return miss(true, directory)
   const root = roots.value.stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .toSorted()[0]
-  return root ? hit(Project.ID.make(root)) : miss(true)
+  return root ? hit(Project.ID.make(root), directory) : miss(true, directory)
 })
+
+export interface ActiveResolution {
+  readonly directory: string
+  readonly found: boolean
+}
 
 export interface Resolver {
   readonly resolve: (
@@ -309,6 +329,11 @@ export interface Resolver {
     fallback: Project.ID,
     messages: ReadonlyArray<SessionHookMessage.RequestMessage>,
   ) => Effect.Effect<Project.ID>
+  readonly resolveActive: (
+    sessionID: SessionSchema.ID,
+    fallback: string,
+    messages: ReadonlyArray<SessionHookMessage.RequestMessage>,
+  ) => Effect.Effect<ActiveResolution>
 }
 
 export const make = Effect.gen(function* () {
@@ -318,8 +343,11 @@ export const make = Effect.gen(function* () {
   const fs = Option.getOrUndefined(yield* Effect.serviceOption(FSUtil.Service))
   const global = Option.getOrUndefined(yield* Effect.serviceOption(Global.Service))
 
-  if (!location || location.vcs !== undefined) {
-    return { resolve: (_sessionID, fallback) => Effect.succeed(fallback) } satisfies Resolver
+  if (!location) {
+    return {
+      resolve: (_sessionID, fallback) => Effect.succeed(fallback),
+      resolveActive: (_sessionID, fallback, _messages) => Effect.succeed({ directory: fallback, found: false }),
+    } satisfies Resolver
   }
 
   // Remote workspaces can carry a resolved Git project ID while leaving location.vcs unset.
@@ -329,9 +357,10 @@ export const make = Effect.gen(function* () {
     location.project.id !== Project.ID.global &&
     !location.project.id.startsWith("scratch-") &&
     location.project.id !== directoryID
-  if (hasRemoteProject) {
-    return { resolve: (_sessionID, fallback) => Effect.succeed(fallback) } satisfies Resolver
-  }
+
+  // Header resolve is a no-op when location already has VCS or is an already-resolved remote workspace.
+  // Active resolution still follows evidence in all cases.
+  const headerEnabled = location.vcs === undefined && !hasRemoteProject
 
   const isLocal = location.workspaceID === undefined && environment?.local !== false
   const rules = environment?.path ?? (isLocal ? path : path.posix)
@@ -389,8 +418,10 @@ export const make = Effect.gen(function* () {
   }
 
   const lookupDirectory = Effect.fnUntraced(function* (directory: string) {
+    // Already-resolved remote workspaces: no git spawn; use candidate directory directly.
+    if (hasRemoteProject) return miss(true, directory)
     if (isLocal) {
-      if (!project) return miss(true)
+      if (!project) return miss(true, directory)
       const realDir = fs ? yield* fs.resolve(directory) : directory
       if (realDir !== directory && isInternal(realDir, localInternalRoots)) return miss(true)
       const resolved = yield* project.resolve(AbsolutePath.make(directory), { persist: false, local: true }).pipe(
@@ -399,14 +430,14 @@ export const make = Effect.gen(function* () {
       )
       if (Option.isNone(resolved)) return miss(false)
       const found = resolved.value
-      if (found.vcs === undefined) return miss(true)
+      if (found.vcs === undefined) return miss(true, found.directory)
       const canonical = fs ? yield* fs.resolve(found.canonical) : found.canonical
       const dirHash = Project.ID.make(Hash.fast(`directory:${canonical}`))
       const rawDirHash = Project.ID.make(Hash.fast(`directory:${found.canonical}`))
-      if (found.id === dirHash || found.id === rawDirHash) return miss(true)
-      return hit(found.id)
+      if (found.id === dirHash || found.id === rawDirHash) return miss(true, found.directory)
+      return hit(found.id, found.directory)
     }
-    if (!environment?.available) return miss(true)
+    if (!environment?.available) return miss(true, directory)
     return yield* remoteGitProject(environment, directory)
   })
 
@@ -438,6 +469,16 @@ export const make = Effect.gen(function* () {
     if (sessions.size > SESSION_CACHE_CAPACITY) {
       const oldest = sessions.keys().next().value
       if (oldest !== undefined) sessions.delete(oldest)
+    }
+  }
+
+  const activeSessions = new Map<SessionSchema.ID, ActiveCursor>()
+  const setActiveCursor = (sessionID: SessionSchema.ID, cursor: ActiveCursor) => {
+    activeSessions.delete(sessionID)
+    activeSessions.set(sessionID, cursor)
+    if (activeSessions.size > SESSION_CACHE_CAPACITY) {
+      const oldest = activeSessions.keys().next().value
+      if (oldest !== undefined) activeSessions.delete(oldest)
     }
   }
 
@@ -591,5 +632,156 @@ export const make = Effect.gen(function* () {
     return scanned.id ?? fallback
   })
 
-  return { resolve } satisfies Resolver
+  const resolveBucketActive = Effect.fnUntraced(function* (
+    candidates: ReadonlyArray<Candidate>,
+    home: string | undefined,
+    roots: ReadonlyArray<string>,
+    tried: Set<string>,
+  ) {
+    let transient = false
+    for (const candidate of candidates) {
+      const directory = yield* candidateDirectory(candidate, home)
+      if (!directory) continue
+      const key = normalizeForCompare(directory)
+      if (tried.has(key)) continue
+      tried.add(key)
+      if (tried.size > MAX_CANDIDATES) return { directory: undefined, capped: true, transient }
+      if (isInternal(directory, roots)) continue
+      const entry = yield* Cache.get(cache, directory)
+      if (entry.directory !== null) return { directory: entry.directory, capped: false, transient: false }
+      if (!entry.cacheable) transient = true
+    }
+    return { directory: undefined, capped: false, transient }
+  })
+
+  const resolveTurnsActive = Effect.fnUntraced(function* (
+    groups: ReadonlyArray<ReadonlyArray<SessionHookMessage.RequestMessage>>,
+    options: { readonly allowOldestSecondary: boolean },
+  ) {
+    const candidates = groups.map((group) => collectMessageCandidates(group, environmentID))
+    if (candidates.every((turn) => turn.primary.length === 0 && turn.secondary.length === 0)) {
+      return { directory: null as string | null, newestTurnHasPrimary: false, transient: false }
+    }
+    const home = yield* getHome()
+    const roots = internalRootsFor(home)
+    const tried = new Set<string>()
+    const newestIndex = candidates.length - 1
+    let transient = false
+
+    for (let index = newestIndex; index >= 0; index--) {
+      const turn = candidates[index]!
+      const primary = yield* resolveBucketActive(turn.primary, home, roots, tried)
+      if (primary.transient) transient = true
+      if (primary.directory !== undefined) {
+        return { directory: primary.directory, newestTurnHasPrimary: index === newestIndex, transient: false }
+      }
+      if (primary.capped) return { directory: null as string | null, newestTurnHasPrimary: false, transient }
+      if (index === 0 && !options.allowOldestSecondary) continue
+      const secondary = yield* resolveBucketActive(turn.secondary, home, roots, tried)
+      if (secondary.transient) transient = true
+      if (secondary.directory !== undefined) {
+        return { directory: secondary.directory, newestTurnHasPrimary: false, transient: false }
+      }
+      if (secondary.capped) return { directory: null as string | null, newestTurnHasPrimary: false, transient }
+    }
+    return { directory: null as string | null, newestTurnHasPrimary: false, transient }
+  })
+
+  const resolveActive: Resolver["resolveActive"] = Effect.fnUntraced(function* (sessionID, fallback, messages) {
+    if (messages.length === 0) {
+      activeSessions.delete(sessionID)
+      return { directory: fallback, found: false } satisfies ActiveResolution
+    }
+    const headKey = messageKey(messages[0])
+    const tailKey = messageKey(messages[messages.length - 1])
+    const prev = activeSessions.get(sessionID)
+    const canResume =
+      prev !== undefined &&
+      messages.length >= prev.messageCount &&
+      prev.headKey === headKey &&
+      messageKey(messages[prev.messageCount - 1]) === prev.tailKey
+
+    if (canResume) {
+      if (messages.length === prev.messageCount) {
+        setActiveCursor(sessionID, prev)
+        return { directory: prev.resolved ?? fallback, found: prev.resolved !== null } satisfies ActiveResolution
+      }
+      const delta = messages.slice(prev.messageCount)
+      const startedNewTurn = delta.some((message) => message.role === "user")
+      const deltaGroups = groupTurns(delta)
+      const continuesPrevTurn = delta[0]?.role !== "user"
+      const scanned = yield* resolveTurnsActive(deltaGroups, {
+        allowOldestSecondary: !(continuesPrevTurn && prev.currentTurnHasPrimary),
+      })
+      if (scanned.directory === null && scanned.transient) {
+        // Leave the cursor behind the transient miss so it retries once the failure TTL expires.
+        return { directory: prev.resolved ?? fallback, found: prev.resolved !== null } satisfies ActiveResolution
+      }
+      const resolved = scanned.directory ?? prev.resolved
+      const currentTurnHasPrimary = startedNewTurn
+        ? scanned.newestTurnHasPrimary
+        : prev.currentTurnHasPrimary || scanned.newestTurnHasPrimary
+      setActiveCursor(sessionID, {
+        messageCount: messages.length,
+        headKey,
+        tailKey,
+        resolved,
+        currentTurnHasPrimary,
+      })
+      return { directory: resolved ?? fallback, found: resolved !== null } satisfies ActiveResolution
+    }
+
+    const groups = groupTurns(messages)
+    const scanned = yield* resolveTurnsActive(groups, { allowOldestSecondary: true })
+    if (scanned.directory === null && scanned.transient) {
+      activeSessions.delete(sessionID)
+      return { directory: fallback, found: false } satisfies ActiveResolution
+    }
+    setActiveCursor(sessionID, {
+      messageCount: messages.length,
+      headKey,
+      tailKey,
+      resolved: scanned.directory,
+      currentTurnHasPrimary: scanned.newestTurnHasPrimary,
+    })
+    return { directory: scanned.directory ?? fallback, found: scanned.directory !== null } satisfies ActiveResolution
+  })
+
+  return {
+    resolve: headerEnabled ? resolve : (_sessionID, fallback) => Effect.succeed(fallback),
+    resolveActive,
+  } satisfies Resolver
 })
+
+/**
+ * Converts lightweight stored evidence (from `SessionHistory.evidence`) into `RequestMessage` shape so
+ * `resolveActive` can extract tool-call and attachment candidates without a full history decode.
+ */
+export const fromStored = (
+  messages: ReadonlyArray<SessionMessage.Info | SessionStored.User>,
+): ReadonlyArray<SessionHookMessage.RequestMessage> => {
+  const result: Array<SessionHookMessage.RequestMessage> = []
+  for (const message of messages) {
+    if (message.type === "user") {
+      const item = Message.make({ id: message.id, role: "user", content: [TextPart.make(message.text)] })
+      if (message.files?.length) attachFiles(item, message.files)
+      result.push(item)
+      continue
+    }
+    if (message.type !== "assistant") continue
+    const content: Array<ToolCallPart> = []
+    for (const part of message.content) {
+      if (part.type !== "tool" || part.state.status === "streaming") continue
+      content.push(
+        ToolCallPart.make({
+          id: part.id,
+          name: part.name,
+          input: part.state.input,
+          ...(part.executed === true ? { providerExecuted: true } : {}),
+        }),
+      )
+    }
+    result.push(Message.make({ id: message.id, role: "assistant", content }))
+  }
+  return result
+}

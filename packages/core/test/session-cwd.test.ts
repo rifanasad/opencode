@@ -28,6 +28,7 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { Ripgrep } from "@opencode/core/ripgrep"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionActiveDirectoryStore } from "@opencode/core/session/active-directory-store"
 import { SessionCwd } from "@opencode/core/session/cwd"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { fromRow } from "@opencode/core/session/info"
@@ -150,6 +151,64 @@ describe("Session cwd", () => {
       const cleared = yield* sessions.get(created.id)
       expect(yield* sessions.cwd(created.id)).toBeUndefined()
       expect(cleared.metadata).toEqual({ source: "updated" })
+    }),
+  )
+})
+
+describe("Session active directory", () => {
+  state.effect("writes, reads, and clears the active directory through the hidden metadata key", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessions = yield* Session.Service
+      const created = yield* sessions.create({ location: local })
+
+      expect(yield* SessionActiveDirectoryStore.read(db, created.id)).toBeUndefined()
+
+      yield* SessionActiveDirectoryStore.write(db, created.id, "/work/repo-a")
+      expect(yield* SessionActiveDirectoryStore.read(db, created.id)).toBe("/work/repo-a")
+      // The public Session.Info metadata stays clean.
+      expect((yield* sessions.get(created.id)).metadata).toBeUndefined()
+
+      yield* SessionActiveDirectoryStore.write(db, created.id, "/work/repo-b")
+      expect(yield* SessionActiveDirectoryStore.read(db, created.id)).toBe("/work/repo-b")
+
+      yield* SessionActiveDirectoryStore.write(db, created.id, undefined)
+      expect(yield* SessionActiveDirectoryStore.read(db, created.id)).toBeUndefined()
+    }),
+  )
+
+  state.effect("a child inherits its parent's active directory at creation", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessions = yield* Session.Service
+      const parent = yield* sessions.create({ location: local })
+      yield* SessionActiveDirectoryStore.write(db, parent.id, "/work/parent-repo")
+
+      const child = yield* sessions.create({ parentID: parent.id })
+      expect(yield* SessionActiveDirectoryStore.read(db, child.id)).toBe("/work/parent-repo")
+      expect((yield* sessions.get(child.id)).metadata).toBeUndefined()
+    }),
+  )
+
+  state.effect("keeps the active directory isolated from caller metadata updates", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessions = yield* Session.Service
+      const created = yield* sessions.create({ location: local, metadata: { source: "test" } })
+      yield* SessionActiveDirectoryStore.write(db, created.id, "/work/repo-a")
+
+      // A caller metadata update that tries to set the hidden key is ignored; the stored value survives.
+      yield* sessions.setMetadata({
+        sessionID: created.id,
+        metadata: { source: "updated", $opencode_experimental_active_directory: "/work/injected" },
+      })
+      expect(yield* SessionActiveDirectoryStore.read(db, created.id)).toBe("/work/repo-a")
+      expect((yield* sessions.get(created.id)).metadata).toEqual({ source: "updated" })
+
+      // A plain metadata update preserves the active directory.
+      yield* sessions.setMetadata({ sessionID: created.id, metadata: { source: "again" } })
+      expect(yield* SessionActiveDirectoryStore.read(db, created.id)).toBe("/work/repo-a")
+      expect((yield* sessions.get(created.id)).metadata).toEqual({ source: "again" })
     }),
   )
 })

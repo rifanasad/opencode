@@ -50,6 +50,7 @@ const markers = [
   ["DeepWork run kickoff", "A DeepWork run is now active for this project"],
   ["Fork update repository", "rifanasad/opencode"],
   ["Fork update release tag", "termux-latest"],
+  ["Active directory scratch store", "$opencode_experimental_active_directory"],
 ]
 for (const [label, marker] of markers) {
   check(label, buf.includes(Buffer.from(marker)), marker)

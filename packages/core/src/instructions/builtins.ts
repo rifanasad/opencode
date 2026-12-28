@@ -17,7 +17,7 @@ export interface Cwd {
 
 export interface Interface {
   /** Loads the built-in instructions, with the session's working directory when it has one. */
-  readonly load: (input?: { readonly cwd?: Cwd }) => Effect.Effect<Instructions.List>
+  readonly load: (input?: { readonly cwd?: Cwd; readonly directory?: string }) => Effect.Effect<Instructions.List>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/InstructionBuiltIns") {}
@@ -62,7 +62,9 @@ const layer = Layer.effect(
               key: Instructions.Key.make("core/temp-dir"),
               codec: Schema.toCodecJson(Schema.String),
               read: Effect.succeed(
-                input?.cwd?.machine ? Instructions.removed : scratchDirectory(global.tmp, location),
+                input?.cwd?.machine
+                  ? Instructions.removed
+                  : scratchDirectory(global.tmp, input?.directory ?? location.project.directory),
               ),
               render: {
                 initial: preferTemporary,
@@ -109,12 +111,12 @@ function environment(
 const box = (lines: ReadonlyArray<string>) => ["<env>", ...lines, "</env>"].join("\n")
 
 /**
- * A per-project scratch directory under the shared temp root, named by the project directory so
+ * A per-project scratch directory under the shared temp root, named by the active directory so
  * parallel work on different repositories never mixes. The write tool creates missing parent
  * directories on demand, so this need not exist until the agent first writes there.
  */
-function scratchDirectory(tmp: string, location: Location.Interface) {
-  const name = path.basename(location.project.directory)
+function scratchDirectory(tmp: string, directory: string) {
+  const name = path.basename(directory)
   return name.length > 0 ? path.join(tmp, name) : tmp
 }
 

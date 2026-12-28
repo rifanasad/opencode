@@ -10,6 +10,7 @@ import { DatabaseBatch } from "../database/batch.js"
 import { Bus } from "../bus.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Model } from "@opencode/schema/model"
+import { SessionActiveDirectoryStore } from "./active-directory-store.js"
 import { SessionCwdStore } from "./cwd-store.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
@@ -1028,7 +1029,10 @@ function projectSession(
             title: event.data.title,
             agent: event.data.agent,
             model: event.data.model,
-            metadata: SessionCwdStore.writeStored(event.data.metadata, undefined),
+            metadata: SessionCwdStore.writeStored(
+              SessionActiveDirectoryStore.writeStored(event.data.metadata, undefined),
+              undefined,
+            ),
             permission: event.data.permissions,
             version: event.data.version,
             time_created: event.created,
@@ -1095,9 +1099,15 @@ function projectSession(
       return setSession(db, event.data.sessionID, { title: event.data.title, time_updated: event.created })
     case SessionEvent.MetadataUpdated.type:
       return Effect.gen(function* () {
-        const existing = yield* SessionCwdStore.read(db, event.data.sessionID)
+        const [existingCwd, existingActive] = yield* Effect.all([
+          SessionCwdStore.read(db, event.data.sessionID),
+          SessionActiveDirectoryStore.read(db, event.data.sessionID),
+        ])
         yield* setSession(db, event.data.sessionID, {
-          metadata: SessionCwdStore.writeStored(event.data.metadata, existing),
+          metadata: SessionActiveDirectoryStore.writeStored(
+            SessionCwdStore.writeStored(event.data.metadata, existingCwd),
+            existingActive,
+          ),
           time_updated: event.created,
         })
       })

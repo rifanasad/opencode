@@ -113,4 +113,34 @@ describe("InstructionBuiltIns", () => {
       expect((yield* readUpdate(yield* context.load(), initialized)).changed).toBe(false)
     }),
   )
+
+  it.effect("uses the supplied directory for temp scratch instead of the location project directory", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(timestamp)
+      const context = yield* InstructionBuiltIns.Service
+      const activeScratch = path.join(temporary, "active-repo")
+
+      const initialized = yield* readInitial(
+        yield* context.load({ directory: AbsolutePath.make("/work/active-repo") }),
+      )
+      expect(initialized.values["core/temp-dir"]).toBe(activeScratch)
+      expect(initialized.text).toContain(
+        `Prefer ${activeScratch} for temporary files in this project. It is scoped per project so scratch from different projects never mixes; do not scatter temporary files in /tmp or the shared temp root.`,
+      )
+
+      // Falling back to the location project directory when no directory is supplied.
+      const fallback = yield* readInitial(yield* context.load())
+      expect(fallback.values["core/temp-dir"]).toBe(projectScratch)
+
+      // Switching the active directory updates the instruction.
+      const moved = yield* readUpdate(
+        yield* context.load({ directory: AbsolutePath.make("/work/other-repo") }),
+        initialized,
+      )
+      expect(moved.values["core/temp-dir"]).toBe(path.join(temporary, "other-repo"))
+      expect(moved.text).toContain(
+        `Prefer ${path.join(temporary, "other-repo")} for temporary files in this project. It is scoped per project so scratch from different projects never mixes; do not scatter temporary files in /tmp or the shared temp root.`,
+      )
+    }),
+  )
 })

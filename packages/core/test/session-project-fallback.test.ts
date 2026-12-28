@@ -744,3 +744,88 @@ describe("SessionModelRequest project header fallback", () => {
       }),
   )
 })
+
+describe("SessionProjectFallback resolveActive", () => {
+  it.effect("returns the fallback directory when there are no messages", () =>
+    Effect.gen(function* () {
+      const root = AbsolutePath.make("/home/user")
+      const loc = location(Location.Ref.make({ directory: root }))
+      const fallback = yield* SessionProjectFallback.make.pipe(
+        Effect.provideService(Location.Service, Location.Service.of(loc)),
+      )
+      const result = yield* fallback.resolveActive(Session.ID.make("ses_active_empty"), "/home/user", [])
+      expect(result).toEqual({ directory: "/home/user", found: false })
+    }),
+  )
+
+  it.live("resolves the active directory from a tool-call path in a git repo", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped("oc-active-dir-")
+      const repo = path.join(tmp.path, "active-repo")
+      yield* Effect.promise(() => fs.mkdir(path.join(repo, "src"), { recursive: true }))
+      yield* Effect.promise(() => initRepo(repo))
+      const file = path.join(repo, "src", "a.ts")
+      yield* Effect.promise(() => fs.writeFile(file, "export const a = 1\n"))
+
+      const home = path.join(tmp.path, "home")
+      yield* Effect.promise(() => fs.mkdir(home, { recursive: true }))
+      const homeAbs = AbsolutePath.make(home)
+      const loc = location(Location.Ref.make({ directory: homeAbs }))
+      const fallback = yield* SessionProjectFallback.make.pipe(
+        Effect.provideService(Location.Service, Location.Service.of(loc)),
+      )
+
+      const messages = [Message.user("edit a file"), ...toolStep("edit", { path: file, oldString: "1", newString: "2" })]
+      const result = yield* fallback.resolveActive(Session.ID.make("ses_active_git"), home, messages)
+      expect(result.found).toBe(true)
+      expect(result.directory).toBe(yield* Effect.promise(() => fs.realpath(repo)))
+    }),
+  )
+
+  it.live("resolves the active directory for a plain (non-git) directory", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped("oc-active-plain-")
+      const plain = path.join(tmp.path, "plain-dir")
+      yield* Effect.promise(() => fs.mkdir(plain, { recursive: true }))
+      const file = path.join(plain, "notes.txt")
+      yield* Effect.promise(() => fs.writeFile(file, "hello"))
+
+      const home = path.join(tmp.path, "home")
+      yield* Effect.promise(() => fs.mkdir(home, { recursive: true }))
+      const homeAbs = AbsolutePath.make(home)
+      const loc = location(Location.Ref.make({ directory: homeAbs }))
+      const fallback = yield* SessionProjectFallback.make.pipe(
+        Effect.provideService(Location.Service, Location.Service.of(loc)),
+      )
+
+      const messages = [Message.user("edit plain"), ...toolStep("edit", { path: file, oldString: "hello", newString: "world" })]
+      const result = yield* fallback.resolveActive(Session.ID.make("ses_active_plain"), home, messages)
+      expect(result.found).toBe(true)
+      expect(result.directory).toBe(yield* Effect.promise(() => fs.realpath(plain)))
+    }),
+  )
+
+  it.effect("does not spawn git for an already-resolved remote workspace", () =>
+    Effect.gen(function* () {
+      const workspaceID = Workspace.ID.make("wrk_active_resolved")
+      const root = AbsolutePath.make("/workspace/main-repo")
+      const mainProjectID = Project.ID.make(Hash.fast("git-remote:github.com/owner/main-repo"))
+      const remote = makeRemoteEnv(workspaceID, () => ({ stdout: "https://github.com/owner/other.git\n", exitCode: 0 }))
+      const loc = {
+        ...location(Location.Ref.make({ directory: root, workspaceID })),
+        project: { id: mainProjectID, directory: root, canonical: root },
+        vcs: undefined,
+      }
+      const fallback = yield* SessionProjectFallback.make.pipe(
+        Effect.provideService(Location.Service, Location.Service.of(loc)),
+        Effect.provideService(Environment.Service, Environment.Service.of(remote.env)),
+      )
+
+      const messages = [Message.user("edit remote"), ...toolStep("edit", { path: "/workspace/main-repo/src/a.ts", oldString: "a", newString: "b" })]
+      const result = yield* fallback.resolveActive(Session.ID.make("ses_active_remote"), "/workspace/main-repo", messages)
+      expect(result.found).toBe(true)
+      expect(result.directory).toBe("/workspace/main-repo/src")
+      expect(remote.spawns).toHaveLength(0)
+    }),
+  )
+})

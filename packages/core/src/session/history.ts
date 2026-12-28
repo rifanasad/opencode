@@ -617,6 +617,41 @@ export const firstUserMessage = Effect.fn("SessionHistory.firstUserMessage")(fun
 })
 
 /**
+ * Lightweight stored evidence for active-directory resolution: the most recent user and assistant rows,
+ * decoded without blob hydration. User files keep `media:` refs (no bytes); assistant parts are merged
+ * from `session_part`. Undecodable rows are skipped rather than failing the whole read.
+ */
+export const evidence = Effect.fn("SessionHistory.evidence")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  limit = 64,
+) {
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        or(eq(SessionMessageTable.type, "user"), eq(SessionMessageTable.type, "assistant")),
+      ),
+    )
+    .orderBy(desc(SessionMessageTable.seq))
+    .limit(limit)
+    .all()
+    .pipe(Effect.orDie)
+  if (rows.length === 0) return []
+  // Reverse to chronological order so parts are attached in seq order.
+  const ordered = [...rows].reverse()
+  const withPartsRows = yield* withParts(db, ordered)
+  const decoded = yield* Effect.forEach(
+    withPartsRows,
+    (row) => decodeStoredRow(row).pipe(Effect.option),
+    { concurrency: 1 },
+  )
+  return decoded.flatMap((item) => (Option.isSome(item) ? [item.value] : []))
+})
+
+/**
  * Maximum stored JSON bytes of decoded history kept per database connection (most recently used last).
  * Matches `SessionBlob`'s 64 MiB cap; rows with `media:` refs stay unhydrated here so their bytes are not double-counted.
  */

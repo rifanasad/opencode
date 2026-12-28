@@ -20,11 +20,14 @@ import { FileMutation } from "../file-mutation.js"
 import { FileWrite } from "../file-write.js"
 import { Flag } from "../flag.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
 import { InstructionDiscovery } from "../instruction-discovery.js"
 import { Instructions } from "../instructions/index.js"
 import { AgentInstructions } from "../instructions/agent.js"
 import { InstructionBuiltIns } from "../instructions/builtins.js"
 import { Location } from "../location.js"
+import { Project } from "../project.js"
 import { MachineInstructions } from "../machine/instructions.js"
 import { Environments } from "../environments.js"
 import { McpInstructions } from "../mcp/instructions.js"
@@ -34,6 +37,7 @@ import { SkillInstructions } from "../skill/instructions.js"
 import { Tool } from "../tool.js"
 import { modelTools } from "../tool/model-policy.js"
 import { WebSearch } from "../websearch.js"
+import { SessionActiveDirectoryStore } from "./active-directory-store.js"
 import { SessionCwd } from "./cwd.js"
 import { SessionCwdInstructions } from "./cwd-instructions.js"
 import { AgentNotFoundError } from "./error.js"
@@ -41,6 +45,7 @@ import { SessionHistory } from "./history.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
+import { SessionProjectFallback } from "./project-fallback.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
@@ -122,6 +127,7 @@ const layer = Layer.effect(
     const config = yield* Config.Service
     const environment = yield* Environment.Service
     const location = yield* Location.Service
+    const projectFallback = yield* SessionProjectFallback.make
     const sessionCwd = yield* SessionCwd.make
     const cwdInstructions = yield* SessionCwdInstructions.Service
     const machineInstructions = yield* MachineInstructions.Service
@@ -245,9 +251,26 @@ const layer = Layer.effect(
         tools: available,
       })
       const cwd = yield* sessionCwd.current(session.id)
+      // Active directory for temp scratch: same-environment cwd wins; otherwise resolve from stored
+      // evidence, then persisted metadata, then the location's project directory.
+      const activeDirectory =
+        cwd && cwd.environment.id === environment.id
+          ? cwd.absolute
+          : yield* Effect.gen(function* () {
+              const persisted = yield* SessionActiveDirectoryStore.read(db, session.id)
+              const fallback = persisted ?? location.project.directory
+              const evidence = yield* SessionHistory.evidence(db, session.id)
+              const resolution = yield* projectFallback.resolveActive(
+                session.id,
+                fallback,
+                SessionProjectFallback.fromStored(evidence),
+              )
+              if (resolution.found) yield* SessionActiveDirectoryStore.write(db, session.id, resolution.directory)
+              return resolution.directory
+            })
       const loaded = yield* Effect.all(
         {
-          builtins: builtins.load({ cwd: cwd && SessionCwd.describe(cwd, environment.id) }),
+          builtins: builtins.load({ cwd: cwd && SessionCwd.describe(cwd, environment.id), directory: activeDirectory }),
           cwd: cwdInstructions.load(cwd, session.id),
           discovery: discovery.load(),
           skills: skillInstructions.load(policy),
@@ -358,6 +381,8 @@ export const node = makeLocationNode({
     FileMutation.node,
     FileWrite.node,
     Flag.node,
+    FSUtil.node,
+    Global.node,
     InstructionBuiltIns.node,
     InstructionDiscovery.node,
     InstructionEntry.node,
@@ -366,6 +391,7 @@ export const node = makeLocationNode({
     Environments.node,
     McpInstructions.node,
     McpTool.node,
+    Project.node,
     ReferenceInstructions.node,
     SessionCwdInstructions.node,
     SessionRunnerModel.node,

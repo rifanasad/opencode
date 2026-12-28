@@ -73,6 +73,7 @@ import { Job } from "./job.js"
 import type { Command } from "./command.js"
 import { Environment } from "./environment/index.js"
 import { Environments } from "./environments.js"
+import { SessionActiveDirectoryStore } from "./session/active-directory-store.js"
 import { SessionCwd } from "./session/cwd.js"
 import { SessionEnvironment } from "./session/environment.js"
 import { InstructionEntry } from "./session/instruction-entry.js"
@@ -377,6 +378,10 @@ const layer = Layer.effect(
           input.cwd === undefined && input.parentID ? yield* SessionCwd.read(db, input.parentID) : undefined
         const cwd = input.cwd ?? inherited
         if (cwd) yield* SessionCwd.write(db, sessionID, cwd)
+        if (input.parentID) {
+          const parentActive = yield* SessionActiveDirectoryStore.read(db, input.parentID)
+          if (parentActive) yield* SessionActiveDirectoryStore.write(db, sessionID, parentActive)
+        }
         // TODO: Restore recorded sessions onto replacement synchronized workspaces in a future API slice.
         return yield* result.get(sessionID).pipe(Effect.orDie)
       }),
