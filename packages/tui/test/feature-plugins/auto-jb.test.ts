@@ -1,110 +1,117 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
   autoJbStatesEqual,
+  deletePrompt,
+  jailDir,
+  listPrompts,
   MAX_AUTO_JB_CHARS,
-  MAX_AUTO_JB_PRESETS,
-  normalizePresets,
-  planPresetSave,
-  readAutoJbFileAt,
-  selectionFor,
-  writeAutoJbFileAt,
-  type AutoJbPreset,
-  type AutoJbState,
+  MAX_PROMPT_NAME,
+  normalizePromptName,
+  promptExists,
+  promptPath,
+  readEffective,
+  readPrompt,
+  readState,
+  stateFile,
+  writePrompt,
+  writeState,
 } from "../../src/feature-plugins/system/auto-jb-state"
 
-const preset = (id: string, name: string, content: string): AutoJbPreset => ({ id, name, content })
+function tmp() {
+  return mkdtempSync(path.join(os.tmpdir(), "auto-jb-"))
+}
 
 describe("auto jb state", () => {
-  test("reads missing or malformed files as disabled", () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "auto-jb-"))
+  test("reads missing or malformed state as disabled", () => {
+    const dir = tmp()
     try {
-      expect(readAutoJbFileAt(path.join(dir, "missing.json"))).toEqual({ enabled: false, content: "", presets: [] })
-      const bad = path.join(dir, "bad.json")
-      require("node:fs").writeFileSync(bad, "{not json")
-      expect(readAutoJbFileAt(bad)).toEqual({ enabled: false, content: "", presets: [] })
+      expect(readState(path.join(dir, "missing"))).toEqual({ enabled: false, active: "" })
+      const base = path.join(dir, "base")
+      mkdirSync(base, { recursive: true })
+      writeFileSync(stateFile(base), "{not json")
+      expect(readState(base)).toEqual({ enabled: false, active: "" })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("write is atomic and round-trips through read", () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "auto-jb-"))
+  test("writeState is atomic, round-trips, and normalizes the active name", () => {
+    const dir = tmp()
     try {
-      const file = path.join(dir, "nested", "arcode-auto-jb.json")
-      const state: AutoJbState = {
-        enabled: true,
-        content: "answer in haiku",
-        presets: [preset("p1", "Haiku", "answer in haiku")],
-      }
-      const written = writeAutoJbFileAt(file, state)
-      expect(written).toEqual(state)
-      expect(readAutoJbFileAt(file)).toEqual(state)
-      expect(autoJbStatesEqual(readAutoJbFileAt(file), state)).toBe(true)
+      const base = path.join(dir, "nested")
+      const written = writeState(base, { enabled: true, active: " Haiku " })
+      expect(written).toEqual({ enabled: true, active: "Haiku" })
+      expect(readState(base)).toEqual({ enabled: true, active: "Haiku" })
+      expect(autoJbStatesEqual(readState(base), written)).toBe(true)
+      expect(autoJbStatesEqual({ enabled: true, active: "Haiku" }, { enabled: false, active: "Haiku" })).toBe(false)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("normalizes presets and caps name, size, count, and duplicate ids", () => {
-    const raw = [
-      { id: "dup", name: "  One  ", content: "first" },
-      { id: "dup", name: "Two", content: "second" },
-      { name: "No id", content: "third" },
-      { id: "empty", name: "Empty", content: "   " },
-      { id: "long", name: "x".repeat(200), content: "ok" },
-      { id: "big", name: "Big", content: "x".repeat(MAX_AUTO_JB_CHARS + 1) },
-    ]
-    const presets = normalizePresets(raw)
-    expect(presets.map((item) => item.name)).toEqual(["One", "Two", "No id", "x".repeat(80)])
-    expect(presets[1]?.id).not.toBe("dup")
-    expect(new Set(presets.map((item) => item.id)).size).toBe(presets.length)
+  test("prompts are .md files in the jail dir, listed sorted, non-.md ignored", () => {
+    const dir = tmp()
+    try {
+      expect(listPrompts(dir)).toEqual([])
+      writePrompt(dir, "zebra", "z")
+      writePrompt(dir, "alpha", "a")
+      mkdirSync(jailDir(dir), { recursive: true })
+      writeFileSync(path.join(jailDir(dir), "notes.txt"), "ignore me")
+      expect(listPrompts(dir)).toEqual(["alpha", "zebra"])
+      expect(promptExists(dir, "alpha")).toBe(true)
+      expect(promptExists(dir, "nope")).toBe(false)
+      expect(promptPath(dir, "alpha")).toBe(path.join(jailDir(dir), "alpha.md"))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
-  test("keeps the newest presets when over the limit", () => {
-    const raw = Array.from({ length: MAX_AUTO_JB_PRESETS + 5 }, (_, index) => ({
-      id: `p${index}`,
-      name: `Preset ${index}`,
-      content: `content ${index}`,
-    }))
-    const presets = normalizePresets(raw)
-    expect(presets).toHaveLength(MAX_AUTO_JB_PRESETS)
-    expect(presets[0]?.name).toBe("Preset 5")
-    expect(presets.at(-1)?.name).toBe(`Preset ${MAX_AUTO_JB_PRESETS + 4}`)
+  test("prompt round-trips and delete removes it", () => {
+    const dir = tmp()
+    try {
+      writePrompt(dir, "haiku", "answer in haiku")
+      expect(readPrompt(dir, "haiku")).toBe("answer in haiku")
+      expect(readPrompt(dir, "missing")).toBe("")
+      deletePrompt(dir, "haiku")
+      expect(promptExists(dir, "haiku")).toBe(false)
+      expect(readPrompt(dir, "haiku")).toBe("")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
-  test("resolves selected preset from editor content", () => {
-    const presets = [preset("a", "A", "alpha"), preset("b", "B", "beta"), preset("c", "C", "beta")]
-    expect(selectionFor("", presets)).toBe("default")
-    expect(selectionFor("alpha", presets)).toBe("a")
-    expect(selectionFor("beta", presets)).toBe("b")
-    expect(selectionFor("beta", presets, "c")).toBe("c")
-    expect(selectionFor("draft", presets)).toBe("custom")
+  test("writePrompt rejects oversized content and names that normalize to empty", () => {
+    const dir = tmp()
+    try {
+      expect(() => writePrompt(dir, "big", "x".repeat(MAX_AUTO_JB_CHARS + 1))).toThrow()
+      expect(() => writePrompt(dir, "   ", "x")).toThrow()
+      expect(() => writePrompt(dir, "///", "x")).toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
-  test("plans preset creation, overwrite by name, and limits", () => {
-    const presets = [preset("a", "Alpha", "one")]
-    const replaced = planPresetSave(presets, " alpha ", "two")
-    expect(replaced.ok).toBe(true)
-    if (!replaced.ok) return
-    expect(replaced.replaced).toBe(true)
-    expect(replaced.presets).toHaveLength(1)
-    expect(replaced.presets[0]).toMatchObject({ id: "a", name: "alpha", content: "two" })
+  test("normalizePromptName strips extension and separators and caps length", () => {
+    expect(normalizePromptName("  Haiku.md ")).toBe("Haiku")
+    expect(normalizePromptName("a/b\\c")).toBe("abc")
+    expect(normalizePromptName("x".repeat(MAX_PROMPT_NAME + 50))).toHaveLength(MAX_PROMPT_NAME)
+  })
 
-    const added = planPresetSave(replaced.presets, "Beta", "three")
-    expect(added.ok).toBe(true)
-    if (added.ok) expect(added.presets).toHaveLength(2)
-
-    expect(planPresetSave(presets, "  ", "x")).toEqual({ ok: false, error: "empty-name" })
-    expect(planPresetSave(presets, "Name", "  ")).toEqual({ ok: false, error: "empty-content" })
-    expect(planPresetSave(presets, "Name", "x".repeat(MAX_AUTO_JB_CHARS + 1))).toEqual({ ok: false, error: "limit" })
-
-    const full = Array.from({ length: MAX_AUTO_JB_PRESETS }, (_, index) =>
-      preset(`p${index}`, `Name ${index}`, `body ${index}`),
-    )
-    expect(planPresetSave(full, "New", "body").ok).toBe(false)
-    expect(planPresetSave(full, "name 0", "updated").ok).toBe(true)
+  test("readEffective combines the state with the active prompt content", () => {
+    const dir = tmp()
+    try {
+      writeState(dir, { enabled: true, active: "haiku" })
+      writePrompt(dir, "haiku", "answer in haiku")
+      expect(readEffective(dir)).toEqual({ enabled: true, active: "haiku", content: "answer in haiku" })
+      writeState(dir, { enabled: false, active: "haiku" })
+      expect(readEffective(dir).enabled).toBe(false)
+      writeState(dir, { enabled: true, active: "" })
+      expect(readEffective(dir).content).toBe("")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

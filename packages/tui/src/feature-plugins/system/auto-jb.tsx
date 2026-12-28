@@ -6,45 +6,54 @@ import { useCursorStyle } from "../../config"
 import { Keymap } from "../../context/keymap"
 import { useTheme } from "../../context/theme"
 import { DialogHeader, DialogLayout, useDialog } from "../../ui/dialog"
-import { useToast } from "../../ui/toast"
 import {
-  autoJbFile,
-  autoJbStatesEqual,
+  configDir,
+  deletePrompt,
   errorText,
   formatCount,
+  listPrompts,
   MAX_AUTO_JB_CHARS,
-  MAX_AUTO_JB_PRESETS,
-  MAX_PRESET_NAME,
-  planPresetSave,
-  readAutoJbFile,
-  selectionFor,
-  writeAutoJbFile,
+  MAX_PROMPT_NAME,
+  normalizePromptName,
+  readPrompt,
+  readState,
+  stateFile,
+  writePrompt,
+  writeState,
   type AutoJbState,
 } from "./auto-jb-state"
 
 type Runtime = {
+  readonly base: string
   readonly state: () => AutoJbState
   readonly saving: () => boolean
   readonly refresh: () => void
   readonly toggle: () => void
   readonly openDialog: () => void
-  readonly write: (next: AutoJbState) => AutoJbState
   readonly file: string
-  readonly displayFile: string
 }
 
-type FocusKey = "toggle" | "preset" | "editor" | "save" | "revert" | "savePreset" | "deletePreset" | "clear" | "close"
-type HoverKey = FocusKey | "nameSave" | "nameCancel"
+type FocusKey = "toggle" | "prompt" | "editor" | "save" | "revert" | "new" | "delete" | "clear" | "close"
 type ActionVariant = "primary" | "secondary" | "destructive"
-
-type PickerOption = { value: string; label: string; content: string; chars: number }
 
 const PICKER_ROWS = 9
 
-function previewText(content: string, limit = 76) {
-  const compact = content.replace(/\s+/g, " ").trim()
-  if (compact.length <= limit) return compact
-  return compact.slice(0, limit - 1) + "…"
+export function AutoJbPill(props: { runtime: Runtime }) {
+  const theme = useTheme()
+  const enabled = () => props.runtime.state().enabled
+  return (
+    <box
+      flexShrink={0}
+      onMouseUp={(event: { stopPropagation?: () => void }) => {
+        event?.stopPropagation?.()
+        props.runtime.toggle()
+      }}
+    >
+      <text fg={enabled() ? theme.text.feedback.success.base : theme.text.muted} wrapMode="none">
+        AutoJB
+      </text>
+    </box>
+  )
 }
 
 function ActionButton(props: {
@@ -91,85 +100,35 @@ function ActionButton(props: {
   )
 }
 
-export function AutoJbPill(props: { runtime: Runtime }) {
-  const theme = useTheme()
-  const [editHovered, setEditHovered] = createSignal(false)
-  const enabled = () => props.runtime.state().enabled
-  return (
-    <box flexShrink={0} flexDirection="row" alignItems="center">
-      <box
-        flexShrink={0}
-        onMouseUp={(event: { stopPropagation?: () => void }) => {
-          event?.stopPropagation?.()
-          props.runtime.toggle()
-        }}
-      >
-        <text fg={enabled() ? theme.text.feedback.success.base : theme.text.muted} wrapMode="none">
-          Auto JB {enabled() ? "●" : "○"}
-        </text>
-      </box>
-      <box
-        flexShrink={0}
-        onMouseOver={() => setEditHovered(true)}
-        onMouseOut={() => setEditHovered(false)}
-        onMouseUp={(event: { stopPropagation?: () => void }) => {
-          event?.stopPropagation?.()
-          props.runtime.openDialog()
-        }}
-      >
-        <text fg={editHovered() ? theme.text.action.secondary.hovered : theme.text.muted} wrapMode="none">
-          {" "}
-          [✎]
-        </text>
-      </box>
-    </box>
-  )
-}
-
 export function AutoJbDialog(props: { runtime: Runtime }) {
   const dialog = useDialog()
   const theme = useTheme().surface("dialog")
-  const toast = useToast()
   const cursorStyle = useCursorStyle()
+  const base = props.runtime.base
 
-  const initial = props.runtime.state()
-  const [saved, setSaved] = createSignal<AutoJbState>(initial)
-  const [content, setContent] = createSignal(initial.content)
-  const [preferredId, setPreferredId] = createSignal<string>()
+  const [state, setState] = createSignal<AutoJbState>(props.runtime.state())
+  const [prompts, setPrompts] = createSignal<string[]>(listPrompts(base))
+  const [active, setActive] = createSignal<string>(state().active)
+  const [content, setContent] = createSignal<string>(state().active ? readPrompt(base, state().active) : "")
+  const [savedContent, setSavedContent] = createSignal<string>(content())
   const [textareaRef, setTextareaRef] = createSignal<TextareaRenderable>()
   const [nameInputRef, setNameInputRef] = createSignal<InputRenderable>()
-  const [focusKey, setFocusKey] = createSignal<FocusKey>("editor")
+  const [focusKey, setFocusKey] = createSignal<FocusKey>("prompt")
   const [editing, setEditing] = createSignal(false)
-  const [hovered, setHovered] = createSignal<HoverKey>()
+  const [newRowOpen, setNewRowOpen] = createSignal(false)
+  const [newName, setNewName] = createSignal("")
   const [pickerOpen, setPickerOpen] = createSignal(false)
   const [pickerIndex, setPickerIndex] = createSignal(0)
-  const [nameRowOpen, setNameRowOpen] = createSignal(false)
-  const [presetName, setPresetName] = createSignal("")
   const [confirmDelete, setConfirmDelete] = createSignal(false)
   const [saving, setSaving] = createSignal(false)
   const [errorDetail, setErrorDetail] = createSignal<string>()
   const [notice, setNotice] = createSignal<{ tone: "success" | "info" | "warning"; text: string }>()
 
-  const enabled = () => saved().enabled
-  const presets = () => saved().presets
-  const selection = createMemo(() => selectionFor(content(), presets(), preferredId()))
-  const selectedPreset = createMemo(() => {
-    const id = selection()
-    if (id === "default" || id === "custom") return undefined
-    return presets().find((preset) => preset.id === id)
-  })
-  const customLabel = () => (content() === saved().content ? "Current instructions" : "Unsaved edits")
-  const selectedLabel = () => {
-    if (selection() === "default") return "Empty (default)"
-    if (selection() === "custom") return customLabel()
-    return selectedPreset()?.name ?? customLabel()
-  }
-  const dirty = () => content() !== saved().content
+  const enabled = () => state().enabled
+  const dirty = () => content() !== savedContent()
   const overMax = () => content().length > MAX_AUTO_JB_CHARS
   const overBy = () => Math.max(0, content().length - MAX_AUTO_JB_CHARS)
   const nearLimit = () => content().length >= Math.floor(MAX_AUTO_JB_CHARS * 0.9)
-
-  // --- feedback ------------------------------------------------------------
 
   const clearFeedback = () => {
     setErrorDetail(undefined)
@@ -183,13 +142,6 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     setNotice(undefined)
     setErrorDetail(text)
   }
-  const noticeColor = (tone: "success" | "info" | "warning") => {
-    if (tone === "success") return theme.text.feedback.success.base
-    if (tone === "warning") return theme.text.feedback.warning.base
-    return theme.text.feedback.info.base
-  }
-
-  // --- editor & persistence -------------------------------------------------
 
   const stopEditing = () => {
     const area = textareaRef()
@@ -207,7 +159,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
   const focusEditor = () => {
     if (saving()) return
     setFocusKey("editor")
-    if (pickerOpen() || nameRowOpen()) return
+    if (pickerOpen() || newRowOpen()) return
     const area = textareaRef()
     if (!area || area.isDestroyed) return
     area.focus()
@@ -225,12 +177,24 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     clearFeedback()
   }
 
-  function persist(next: AutoJbState) {
+  const reload = () => {
+    const nextPrompts = listPrompts(base)
+    setPrompts(nextPrompts)
+    const nextActive = nextPrompts.includes(active()) ? active() : (nextPrompts[0] ?? "")
+    setActive(nextActive)
+    const nextContent = nextActive ? readPrompt(base, nextActive) : ""
+    setContent(nextContent)
+    setSavedContent(nextContent)
+    setState(readState(base))
+  }
+
+  function persistState(next: AutoJbState) {
     if (saving()) return undefined
     setSaving(true)
     try {
-      const written = props.runtime.write(next)
-      setSaved(written)
+      const written = writeState(base, next)
+      setState(written)
+      props.runtime.refresh()
       return written
     } catch (cause) {
       fail(errorText(cause))
@@ -245,54 +209,36 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     const next = !enabled()
     setConfirmDelete(false)
     if (next && content().trim().length === 0) {
-      flash("warning", "Add instructions before enabling Auto JB")
+      flash("warning", "Add a prompt before enabling Auto JB")
       return
     }
     if (next && overMax()) {
-      fail(`Keep instructions to ${formatCount(MAX_AUTO_JB_CHARS)} characters or fewer`)
+      fail(`Keep prompts to ${formatCount(MAX_AUTO_JB_CHARS)} characters or fewer`)
       return
     }
-    if (next) {
-      const written = persist({ ...saved(), enabled: true, content: content() })
-      if (!written) return
-      flash("success", "Auto JB enabled with the current instructions")
-      return
-    }
-    const written = persist({ ...saved(), enabled: false })
+    const written = persistState({ ...state(), enabled: next, active: active() })
     if (!written) return
-    flash("info", "Auto JB disabled")
+    flash("success", next ? "Auto JB enabled" : "Auto JB disabled")
   }
 
   function save() {
     if (saving()) return
-    if (overMax()) {
-      fail(`Instructions exceed ${formatCount(MAX_AUTO_JB_CHARS)} characters by ${formatCount(overBy())}`)
+    if (!active()) {
+      flash("warning", "Create or pick a prompt first")
       return
     }
-    const text = content()
-    const wasEnabled = enabled()
-    const empty = text.trim().length === 0
+    if (overMax()) {
+      fail(`Prompt exceeds ${formatCount(MAX_AUTO_JB_CHARS)} characters by ${formatCount(overBy())}`)
+      return
+    }
     setSaving(true)
     setErrorDetail(undefined)
     try {
-      const written = props.runtime.write({ enabled: empty ? false : wasEnabled, content: text, presets: presets() })
-      setSaved(written)
-      dialog.clear()
-      if (empty) {
-        toast.show({
-          title: "Auto JB",
-          message: wasEnabled ? "Instructions cleared — Auto JB turned off" : "Instructions cleared",
-          variant: wasEnabled ? "warning" : "info",
-          duration: 3000,
-        })
-        return
-      }
-      toast.show({
-        title: "Auto JB",
-        message: `Saved ${formatCount(written.content.length)} characters`,
-        variant: "success",
-        duration: 2500,
-      })
+      writePrompt(base, active(), content())
+      setSavedContent(content())
+      setPrompts(listPrompts(base))
+      const written = persistState({ ...state(), active: active() })
+      if (written) flash("success", `Saved ${formatCount(content().length)} characters to ${active()}.md`)
     } catch (cause) {
       setErrorDetail(errorText(cause))
     } finally {
@@ -302,42 +248,65 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
 
   function revert() {
     if (saving() || !dirty()) return
-    setEditorContent(saved().content)
-    setPreferredId(undefined)
-    setConfirmDelete(false)
+    setEditorContent(active() ? readPrompt(base, active()) : "")
     clearFeedback()
   }
 
   function clearEditor() {
     if (saving() || content().length === 0) return
     setEditorContent("")
-    setPreferredId(undefined)
-    setConfirmDelete(false)
-    clearFeedback()
     focusEditor()
   }
 
-  // --- instruction set picker -----------------------------------------------
+  function openNewRow() {
+    if (saving()) return
+    stopEditing()
+    setPickerOpen(false)
+    setConfirmDelete(false)
+    clearFeedback()
+    setNewName("")
+    setNewRowOpen(true)
+  }
+  function closeNewRow() {
+    setNewRowOpen(false)
+    setFocusKey("new")
+  }
+  function submitNewName() {
+    const name = normalizePromptName(newName())
+    if (!name) return flash("warning", "Enter a prompt name")
+    if (saving()) return
+    setSaving(true)
+    setErrorDetail(undefined)
+    try {
+      writePrompt(base, name, content())
+      setActive(name)
+      setSavedContent(content())
+      setPrompts(listPrompts(base))
+      setNewRowOpen(false)
+      setFocusKey("new")
+      const written = persistState({ ...state(), active: name })
+      if (written) flash("success", `Created ${name}.md`)
+    } catch (cause) {
+      setErrorDetail(errorText(cause))
+    } finally {
+      setSaving(false)
+    }
+  }
+  function deleteActive() {
+    if (saving() || !active()) return
+    if (!confirmDelete()) {
+      setConfirmDelete(true)
+      clearFeedback()
+      return
+    }
+    deletePrompt(base, active())
+    setConfirmDelete(false)
+    clearFeedback()
+    reload()
+    flash("info", "Deleted prompt")
+  }
 
-  const pickerOptions = createMemo<PickerOption[]>(() => [
-    { value: "default", label: "Empty (default)", content: "", chars: 0 },
-    ...presets().map((preset) => ({
-      value: preset.id,
-      label: preset.name,
-      content: preset.content,
-      chars: preset.content.length,
-    })),
-    ...(selection() === "custom"
-      ? [
-          {
-            value: "custom",
-            label: content() === saved().content ? "Custom instructions" : "Unsaved edits",
-            content: content(),
-            chars: content().length,
-          },
-        ]
-      : []),
-  ])
+  const pickerOptions = createMemo<string[]>(() => prompts())
   const pickerStart = createMemo(() =>
     Math.min(
       Math.max(0, pickerIndex() - Math.floor(PICKER_ROWS / 2)),
@@ -355,7 +324,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
   function jumpPicker(index: number) {
     const length = pickerOptions().length
     if (length === 0) return
-    setPickerIndex(Math.max(0, Math.min(length - 1, index)))
+    setPickerIndex(Math.max(0, Math.min(index, length - 1)))
   }
   function openPicker() {
     if (saving()) return
@@ -363,118 +332,33 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     setConfirmDelete(false)
     clearFeedback()
     const options = pickerOptions()
-    const index = options.findIndex((option) => option.value === selection())
+    const index = options.findIndex((option) => option === active())
     setPickerIndex(index >= 0 ? index : 0)
     setPickerOpen(true)
   }
   function closePicker() {
     setPickerOpen(false)
-    setFocusKey("preset")
+    setFocusKey("prompt")
   }
-  function pickOption(value: string) {
+  function pickPrompt(name: string) {
     setPickerOpen(false)
     setConfirmDelete(false)
     clearFeedback()
-    if (value === "custom") {
-      setFocusKey("editor")
-      return
-    }
-    if (value === "default") {
-      setEditorContent("")
-      setPreferredId(undefined)
-      setFocusKey("editor")
-      return
-    }
-    const preset = presets().find((item) => item.id === value)
-    if (!preset) {
-      setFocusKey("preset")
-      return
-    }
-    setEditorContent(preset.content)
-    setPreferredId(preset.id)
+    setActive(name)
+    const next = readPrompt(base, name)
+    setEditorContent(next)
+    setSavedContent(next)
     setFocusKey("editor")
   }
 
-  // --- presets ---------------------------------------------------------------
-
-  function openNameRow() {
-    if (saving()) return
-    stopEditing()
-    setPickerOpen(false)
-    setConfirmDelete(false)
-    clearFeedback()
-    setPresetName(selectedPreset()?.name ?? "")
-    setNameRowOpen(true)
-  }
-  function closeNameRow() {
-    setNameRowOpen(false)
-    setFocusKey("savePreset")
-  }
-  function submitPresetName() {
-    if (saving()) return
-    if (overMax()) {
-      fail(`Keep instructions to ${formatCount(MAX_AUTO_JB_CHARS)} characters or fewer`)
-      return
-    }
-    const plan = planPresetSave(presets(), presetName(), content())
-    if (!plan.ok) {
-      if (plan.error === "empty-name") return flash("warning", "Enter a preset name")
-      if (plan.error === "empty-content") return flash("warning", "Add instructions before saving a preset")
-      return fail(`Keep presets to ${MAX_AUTO_JB_PRESETS} and instructions to ${formatCount(MAX_AUTO_JB_CHARS)} characters`)
-    }
-    setSaving(true)
-    setErrorDetail(undefined)
-    try {
-      const written = props.runtime.write({ enabled: enabled(), content: content(), presets: plan.presets })
-      setSaved(written)
-      setPreferredId(plan.preset.id)
-      setNameRowOpen(false)
-      setFocusKey("savePreset")
-      flash("success", plan.replaced ? `Updated preset “${plan.preset.name}”` : `Saved preset “${plan.preset.name}”`)
-    } catch (cause) {
-      setErrorDetail(errorText(cause))
-    } finally {
-      setSaving(false)
-    }
-  }
-  function deletePreset() {
-    const preset = selectedPreset()
-    if (saving() || !preset) return
-    if (!confirmDelete()) {
-      setConfirmDelete(true)
-      clearFeedback()
-      return
-    }
-    setConfirmDelete(false)
-    setSaving(true)
-    setErrorDetail(undefined)
-    try {
-      const written = props.runtime.write({
-        enabled: enabled(),
-        content: saved().content,
-        presets: presets().filter((item) => item.id !== preset.id),
-      })
-      setSaved(written)
-      setPreferredId(undefined)
-      setConfirmDelete(false)
-      flash("info", `Deleted preset “${preset.name}”`)
-    } catch (cause) {
-      setErrorDetail(errorText(cause))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  // --- focus -----------------------------------------------------------------
-
   const focusables = createMemo<Array<{ key: FocusKey; disabled: boolean }>>(() => [
     { key: "toggle", disabled: saving() },
-    { key: "preset", disabled: saving() },
+    { key: "prompt", disabled: saving() },
     { key: "editor", disabled: saving() },
-    { key: "save", disabled: saving() || overMax() },
+    { key: "save", disabled: saving() || overMax() || !active() },
     { key: "revert", disabled: saving() || !dirty() },
-    { key: "savePreset", disabled: saving() || overMax() || content().trim().length === 0 },
-    { key: "deletePreset", disabled: saving() || !selectedPreset() },
+    { key: "new", disabled: saving() },
+    { key: "delete", disabled: saving() || !active() },
     { key: "clear", disabled: saving() || content().length === 0 },
     { key: "close", disabled: saving() },
   ])
@@ -486,7 +370,6 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     const index = list.findIndex((item) => item.key === focusKey())
     const next = index < 0 ? (delta > 0 ? 0 : list.length - 1) : (index + delta + list.length) % list.length
     setConfirmDelete(false)
-    setHovered(undefined)
     setFocusKey(list[next]!.key)
   }
   function leaveEditor(delta: number) {
@@ -495,25 +378,23 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
   }
   function activate(key: FocusKey) {
     if (saving()) return
-    if (key !== "deletePreset") setConfirmDelete(false)
+    if (key !== "delete") setConfirmDelete(false)
     if (key === "toggle") return toggleEnabled()
-    if (key === "preset") return openPicker()
+    if (key === "prompt") return openPicker()
     if (key === "editor") return focusEditor()
     if (key === "save") return save()
     if (key === "revert") return revert()
-    if (key === "savePreset") return openNameRow()
-    if (key === "deletePreset") return deletePreset()
+    if (key === "new") return openNewRow()
+    if (key === "delete") return deleteActive()
     if (key === "clear") return clearEditor()
     dialog.clear()
   }
 
-  const rowFocused = (key: FocusKey) => focusKey() === key && !editing() && !pickerOpen() && !nameRowOpen()
-  const rowHovered = (key: HoverKey) => hovered() === key && !saving()
-  const controlColor = (key: FocusKey) =>
-    rowFocused(key) || rowHovered(key) ? theme.text.formfield.focused : theme.text.formfield.base
+  const rowFocused = (key: FocusKey) => focusKey() === key && !editing() && !pickerOpen() && !newRowOpen()
+  const controlColor = (key: FocusKey) => (rowFocused(key) ? theme.text.formfield.selected : theme.text.formfield.base)
 
   createEffect(() => {
-    if (pickerOpen() || nameRowOpen() || saving()) {
+    if (pickerOpen() || newRowOpen() || saving()) {
       stopEditing()
       return
     }
@@ -526,7 +407,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     const timer = setTimeout(() => {
       const current = textareaRef()
       if (!current || current.isDestroyed) return
-      if (focusKey() !== "editor" || pickerOpen() || nameRowOpen() || saving()) return
+      if (focusKey() !== "editor" || pickerOpen() || newRowOpen() || saving()) return
       current.focus()
       current.gotoLineEnd()
       setEditing(true)
@@ -534,11 +415,9 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     onCleanup(() => clearTimeout(timer))
   })
 
-  // --- keyboard layers -------------------------------------------------------
-
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: !pickerOpen() && !editing() && !nameRowOpen(),
+    enabled: !pickerOpen() && !editing() && !newRowOpen(),
     priority: 2,
     commands: [
       { bind: "up", title: "Previous control", group: "Auto JB", run: () => moveFocus(-1) },
@@ -550,7 +429,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
       { bind: "return", title: "Activate control", group: "Auto JB", run: () => activate(focusKey()) },
       { bind: "space", title: "Activate control", group: "Auto JB", run: () => activate(focusKey()) },
       { bind: "e", title: "Toggle Auto JB", group: "Auto JB", run: toggleEnabled },
-      { bind: "ctrl+s", title: "Save Auto JB", group: "Auto JB", run: save },
+      { bind: "ctrl+s", title: "Save prompt", group: "Auto JB", run: save },
       {
         bind: "escape",
         title: "Close Auto JB",
@@ -565,42 +444,26 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
   Keymap.createLayer(() => ({
     mode: "modal",
     target: textareaRef,
-    enabled: editing() && !pickerOpen() && !nameRowOpen() && !saving(),
+    enabled: editing() && !pickerOpen() && !newRowOpen() && !saving(),
     priority: 3,
     commands: [
-      {
-        bind: "return",
-        title: "New line",
-        group: "Auto JB",
-        run: () => {
-          const area = textareaRef()
-          if (area && !area.isDestroyed) area.newLine()
-        },
-      },
-      {
-        bind: "shift+return",
-        title: "New line",
-        group: "Auto JB",
-        run: () => {
-          const area = textareaRef()
-          if (area && !area.isDestroyed) area.newLine()
-        },
-      },
+      { bind: "return", title: "New line", group: "Auto JB", run: () => textareaRef()?.newLine() },
+      { bind: "shift+return", title: "New line", group: "Auto JB", run: () => textareaRef()?.newLine() },
       { bind: "escape", title: "Stop editing", group: "Auto JB", run: stopEditing },
       { bind: "tab", title: "Next control", group: "Auto JB", run: () => leaveEditor(1) },
       { bind: "shift+tab", title: "Previous control", group: "Auto JB", run: () => leaveEditor(-1) },
-      { bind: "ctrl+s", title: "Save Auto JB", group: "Auto JB", run: save },
+      { bind: "ctrl+s", title: "Save prompt", group: "Auto JB", run: save },
     ],
   }))
 
   Keymap.createLayer(() => ({
     mode: "modal",
     target: nameInputRef,
-    enabled: nameRowOpen(),
+    enabled: newRowOpen(),
     priority: 4,
     commands: [
-      { bind: "return", title: "Save as preset", group: "Auto JB", run: submitPresetName },
-      { bind: "escape", title: "Cancel preset", group: "Auto JB", run: closeNameRow },
+      { bind: "return", title: "Create prompt", group: "Auto JB", run: submitNewName },
+      { bind: "escape", title: "Cancel", group: "Auto JB", run: closeNewRow },
     ],
   }))
 
@@ -609,40 +472,38 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
     enabled: pickerOpen(),
     priority: 4,
     commands: [
-      { bind: "up", title: "Previous instruction set", group: "Auto JB", run: () => stepPicker(-1) },
-      { bind: "k", title: "Previous instruction set", group: "Auto JB", run: () => stepPicker(-1) },
-      { bind: "down", title: "Next instruction set", group: "Auto JB", run: () => stepPicker(1) },
-      { bind: "j", title: "Next instruction set", group: "Auto JB", run: () => stepPicker(1) },
+      { bind: "up", title: "Previous prompt", group: "Auto JB", run: () => stepPicker(-1) },
+      { bind: "k", title: "Previous prompt", group: "Auto JB", run: () => stepPicker(-1) },
+      { bind: "down", title: "Next prompt", group: "Auto JB", run: () => stepPicker(1) },
+      { bind: "j", title: "Next prompt", group: "Auto JB", run: () => stepPicker(1) },
       { bind: "pageup", title: "Previous page", group: "Auto JB", run: () => jumpPicker(pickerIndex() - PICKER_ROWS) },
       { bind: "pagedown", title: "Next page", group: "Auto JB", run: () => jumpPicker(pickerIndex() + PICKER_ROWS) },
-      { bind: "home", title: "First instruction set", group: "Auto JB", run: () => jumpPicker(0) },
-      { bind: "end", title: "Last instruction set", group: "Auto JB", run: () => jumpPicker(pickerOptions().length - 1) },
+      { bind: "home", title: "First prompt", group: "Auto JB", run: () => jumpPicker(0) },
+      { bind: "end", title: "Last prompt", group: "Auto JB", run: () => jumpPicker(pickerOptions().length - 1) },
       {
         bind: "return",
-        title: "Use instruction set",
+        title: "Use prompt",
         group: "Auto JB",
         run: () => {
           const option = pickerActive()
-          if (option) pickOption(option.value)
+          if (option) pickPrompt(option)
         },
       },
       { bind: "escape", title: "Back", group: "Auto JB", run: closePicker },
     ],
   }))
 
-  // --- rendering -------------------------------------------------------------
-
-  const hints = () => {
-    if (nameRowOpen()) return "enter save preset · esc cancel · matching name overwrites"
-    if (editing()) return "typing edits instructions · tab leave · esc stop editing · ctrl+s save"
-    return "↑/↓ move · enter activate · e toggle · ctrl+s save · esc close"
-  }
-
   const closeHeader = () => {
     if (saving()) return
     if (pickerOpen()) return closePicker()
-    if (nameRowOpen()) return closeNameRow()
+    if (newRowOpen()) return closeNewRow()
     dialog.clear()
+  }
+
+  const hints = () => {
+    if (newRowOpen()) return "enter create · esc cancel"
+    if (editing()) return "typing edits the prompt · tab leave · esc stop · ctrl+s save"
+    return "↑/↓ move · enter activate · e toggle · ctrl+s save · esc close"
   }
 
   return (
@@ -658,12 +519,12 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
               <text fg={enabled() ? theme.text.feedback.success.base : theme.text.muted}>
                 {enabled() ? "● On" : "○ Off"}
               </text>
-              <Show when={dirty() && !pickerOpen() && !nameRowOpen()}>
+              <Show when={dirty() && !pickerOpen() && !newRowOpen()}>
                 <text fg={theme.text.feedback.warning.base}>· unsaved</text>
               </Show>
             </box>
           }
-          closeLabel={pickerOpen() || nameRowOpen() ? "← esc" : "esc"}
+          closeLabel={pickerOpen() || newRowOpen() ? "← esc" : "esc"}
           onClose={closeHeader}
         />
       }
@@ -673,17 +534,14 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
         fallback={
           <box gap={0}>
             <text fg={theme.text.muted} wrapMode="none" truncate>
-              Replaces workspace AGENTS.md while on · {props.runtime.displayFile}
+              Replaces workspace AGENTS.md while on · {props.runtime.file}
             </text>
             <box
               flexDirection="row"
               alignItems="center"
               gap={1}
               onMouseOver={() => {
-                if (!saving()) setHovered("toggle")
-              }}
-              onMouseOut={() => {
-                if (hovered() === "toggle") setHovered(undefined)
+                if (!saving()) setFocusKey("toggle")
               }}
               onMouseUp={() => {
                 if (!saving()) toggleEnabled()
@@ -695,7 +553,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
               <text fg={enabled() ? theme.text.feedback.success.base : theme.text.muted}>{enabled() ? "●" : "○"}</text>
               <text
                 fg={controlColor("toggle")}
-                attributes={rowFocused("toggle") || rowHovered("toggle") ? TextAttributes.BOLD : undefined}
+                attributes={rowFocused("toggle") ? TextAttributes.BOLD : undefined}
               >
                 Auto JB {enabled() ? "enabled" : "disabled"}
               </text>
@@ -707,29 +565,26 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
               alignItems="center"
               gap={1}
               onMouseOver={() => {
-                if (!saving()) setHovered("preset")
-              }}
-              onMouseOut={() => {
-                if (hovered() === "preset") setHovered(undefined)
+                if (!saving()) setFocusKey("prompt")
               }}
               onMouseUp={() => {
                 if (!saving()) openPicker()
               }}
             >
-              <text fg={rowFocused("preset") ? theme.text.formfield.selected : theme.text.formfield.base}>
-                {rowFocused("preset") ? "▌" : " "}
+              <text fg={rowFocused("prompt") ? theme.text.formfield.selected : theme.text.formfield.base}>
+                {rowFocused("prompt") ? "▌" : " "}
               </text>
-              <text fg={theme.text.muted}>Instruction set</text>
+              <text fg={theme.text.muted}>Prompt</text>
               <text
-                fg={controlColor("preset")}
-                attributes={rowFocused("preset") || rowHovered("preset") ? TextAttributes.BOLD : undefined}
+                fg={controlColor("prompt")}
+                attributes={rowFocused("prompt") ? TextAttributes.BOLD : undefined}
               >
-                {selectedLabel()} ▾
+                {active() ? `${active()}.md` : "(none)"} ▾
               </text>
               <box flexGrow={1} />
-              <text fg={theme.text.muted}>{presets().length === 1 ? "1 saved" : `${presets().length} saved`}</text>
+              <text fg={theme.text.muted}>{prompts().length === 1 ? "1 prompt" : `${prompts().length} prompts`}</text>
             </box>
-            <Show when={nameRowOpen()}>
+            <Show when={newRowOpen()}>
               <box flexDirection="row" alignItems="center" gap={1} marginTop={1}>
                 <text fg={theme.text.muted}>Name</text>
                 <box
@@ -743,16 +598,16 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
                   <input
                     ref={(value: InputRenderable) => {
                       setNameInputRef(value)
-                      value.value = presetName()
+                      value.value = newName()
                       queueMicrotask(() => {
-                        if (value.isDestroyed || !nameRowOpen()) return
+                        if (value.isDestroyed || !newRowOpen()) return
                         value.focus()
                         value.gotoLineEnd()
                       })
                     }}
                     width="100%"
-                    maxLength={MAX_PRESET_NAME}
-                    placeholder="Preset name"
+                    maxLength={MAX_PROMPT_NAME}
+                    placeholder="Prompt name"
                     placeholderColor={theme.text.muted}
                     backgroundColor="transparent"
                     focusedBackgroundColor="transparent"
@@ -761,7 +616,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
                     cursorColor={theme.text.formfield.focused}
                     cursorStyle={cursorStyle()}
                     onInput={(value: string) => {
-                      setPresetName(value)
+                      setNewName(value)
                       setConfirmDelete(false)
                       clearFeedback()
                     }}
@@ -769,21 +624,21 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
                 </box>
                 <ActionButton
                   focused={false}
-                  hovered={hovered() === "nameSave" && !saving()}
-                  title="Save preset"
+                  hovered={false}
+                  title="Create"
                   variant="primary"
-                  disabled={saving() || overMax()}
-                  onHover={(value) => setHovered(value ? "nameSave" : undefined)}
-                  onPress={submitPresetName}
+                  disabled={saving()}
+                  onHover={() => {}}
+                  onPress={submitNewName}
                 />
                 <ActionButton
                   focused={false}
-                  hovered={hovered() === "nameCancel" && !saving()}
+                  hovered={false}
                   title="Cancel"
                   variant="secondary"
                   disabled={saving()}
-                  onHover={(value) => setHovered(value ? "nameCancel" : undefined)}
-                  onPress={closeNameRow}
+                  onHover={() => {}}
+                  onPress={closeNewRow}
                 />
               </box>
             </Show>
@@ -793,12 +648,12 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
                   fg={
                     overMax()
                       ? theme.text.feedback.error.base
-                      : focusKey() === "editor" && !pickerOpen() && !nameRowOpen()
+                      : focusKey() === "editor" && !pickerOpen() && !newRowOpen()
                         ? theme.text.formfield.selected
                         : theme.text.formfield.base
                   }
                 >
-                  {focusKey() === "editor" && !pickerOpen() && !nameRowOpen() ? "▌" : " "}
+                  {focusKey() === "editor" && !pickerOpen() && !newRowOpen() ? "▌" : " "}
                 </text>
               </box>
               <box
@@ -815,7 +670,7 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
                   width="100%"
                   wrapMode="word"
                   initialValue={content()}
-                  placeholder="Paste or type Auto JB instructions…"
+                  placeholder="Paste or type the jailbreak prompt…"
                   placeholderColor={theme.text.muted}
                   backgroundColor="transparent"
                   focusedBackgroundColor="transparent"
@@ -863,7 +718,16 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
             <Show when={!errorDetail() && notice()}>
               {(current) => (
                 <box marginTop={1}>
-                  <text fg={noticeColor(current().tone)} wrapMode="word">
+                  <text
+                    fg={
+                      current().tone === "success"
+                        ? theme.text.feedback.success.base
+                        : current().tone === "warning"
+                          ? theme.text.feedback.warning.base
+                          : theme.text.feedback.info.base
+                    }
+                    wrapMode="word"
+                  >
                     {current().text}
                   </text>
                 </box>
@@ -873,62 +737,62 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
               <box flexDirection="row" gap={1} flexWrap="wrap">
                 <ActionButton
                   focused={rowFocused("save")}
-                  hovered={rowHovered("save")}
+                  hovered={false}
                   title={saving() ? "Saving…" : "Save"}
                   variant="primary"
-                  disabled={saving() || overMax()}
-                  onHover={(value) => setHovered(value ? "save" : undefined)}
+                  disabled={saving() || overMax() || !active()}
+                  onHover={() => {}}
                   onPress={save}
                 />
                 <ActionButton
                   focused={rowFocused("revert")}
-                  hovered={rowHovered("revert")}
+                  hovered={false}
                   title="Revert"
                   variant="secondary"
                   disabled={saving() || !dirty()}
-                  onHover={(value) => setHovered(value ? "revert" : undefined)}
+                  onHover={() => {}}
                   onPress={revert}
                 />
                 <Show when={content().length > 0}>
                   <ActionButton
                     focused={rowFocused("clear")}
-                    hovered={rowHovered("clear")}
+                    hovered={false}
                     title="Clear"
                     variant="secondary"
                     disabled={saving()}
-                    onHover={(value) => setHovered(value ? "clear" : undefined)}
+                    onHover={() => {}}
                     onPress={clearEditor}
                   />
                 </Show>
               </box>
               <box flexDirection="row" gap={1} flexWrap="wrap">
                 <ActionButton
-                  focused={rowFocused("savePreset")}
-                  hovered={rowHovered("savePreset")}
-                  title="Save as preset"
+                  focused={rowFocused("new")}
+                  hovered={false}
+                  title="New"
                   variant="secondary"
-                  disabled={saving() || overMax() || content().trim().length === 0}
-                  onHover={(value) => setHovered(value ? "savePreset" : undefined)}
-                  onPress={openNameRow}
+                  disabled={saving()}
+                  onHover={() => {}}
+                  onPress={openNewRow}
                 />
-                <Show when={selectedPreset()}>
+                <Show when={active()}>
                   <ActionButton
-                    focused={rowFocused("deletePreset")}
-                    hovered={rowHovered("deletePreset")}
-                    title={confirmDelete() ? "Confirm delete" : "Delete preset"}
+                    focused={rowFocused("delete")}
+                    hovered={false}
+                    title={confirmDelete() ? "Confirm delete" : "Delete"}
                     variant="destructive"
                     disabled={saving()}
-                    onHover={(value) => setHovered(value ? "deletePreset" : undefined)}
-                    onPress={deletePreset}
+                    onHover={() => {}}
+                    onPress={deleteActive}
                   />
                 </Show>
                 <ActionButton
                   focused={rowFocused("close")}
-                  hovered={rowHovered("close")}
+                  hovered={false}
                   title="Close"
                   variant="secondary"
                   disabled={saving()}
-                  onHover={(value) => setHovered(value ? "close" : undefined)}
+                  onHover={() => {}}
                   onPress={() => dialog.clear()}
                 />
               </box>
@@ -942,36 +806,36 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
         <box gap={0}>
           <box flexDirection="row" justifyContent="space-between">
             <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
-              Instruction set
+              Prompts
             </text>
-            <text fg={theme.text.muted}>{presets().length === 1 ? "1 preset" : `${presets().length} presets`}</text>
+            <text fg={theme.text.muted}>{prompts().length === 1 ? "1 prompt" : `${prompts().length} prompts`}</text>
           </box>
           <box flexDirection="column" marginTop={1}>
             <For each={pickerVisible()}>
-              {(option, localIndex) => {
+              {(name, localIndex) => {
                 const index = () => pickerStart() + localIndex()
-                const active = () => pickerIndex() === index()
-                const current = () => option.value === selection()
+                const isActive = () => pickerIndex() === index()
+                const current = () => name === active()
                 return (
                   <box
                     flexDirection="row"
                     alignItems="center"
-                    backgroundColor={active() ? theme.background.formfield.focused : undefined}
+                    backgroundColor={isActive() ? theme.background.formfield.focused : undefined}
                     onMouseOver={() => setPickerIndex(index())}
-                    onMouseUp={() => pickOption(option.value)}
+                    onMouseUp={() => pickPrompt(name)}
                   >
                     <text
-                      fg={active() ? theme.text.formfield.focused : theme.text.formfield.base}
+                      fg={isActive() ? theme.text.formfield.focused : theme.text.formfield.base}
                       flexShrink={0}
                       wrapMode="none"
                     >
-                      {active() ? "▌ " : "  "}
+                      {isActive() ? "▌ " : "  "}
                       {current() ? "● " : "○ "}
                     </text>
                     <box flexGrow={1} flexShrink={1} minWidth={0}>
                       <text
                         fg={
-                          active()
+                          isActive()
                             ? theme.text.formfield.focused
                             : current()
                               ? theme.text.formfield.selected
@@ -980,15 +844,11 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
                         wrapMode="none"
                         truncate
                       >
-                        {option.label}
+                        {name}.md
                       </text>
                     </box>
-                    <text
-                      fg={active() ? theme.text.formfield.focused : theme.text.muted}
-                      flexShrink={0}
-                      wrapMode="none"
-                    >
-                      {option.value === "default" ? "empty" : `${formatCount(option.chars)} chars`}
+                    <text fg={isActive() ? theme.text.formfield.focused : theme.text.muted} flexShrink={0} wrapMode="none">
+                      {formatCount(readPrompt(base, name).length)} chars
                     </text>
                   </box>
                 )
@@ -997,27 +857,10 @@ export function AutoJbDialog(props: { runtime: Runtime }) {
           </box>
           <Show when={pickerOptions().length > PICKER_ROWS}>
             <text fg={theme.text.muted} marginTop={0}>
-              {pickerStart() + 1}–{Math.min(pickerStart() + PICKER_ROWS, pickerOptions().length)} of {pickerOptions().length}
+              {pickerStart() + 1}–{Math.min(pickerStart() + PICKER_ROWS, pickerOptions().length)} of{" "}
+              {pickerOptions().length}
             </text>
           </Show>
-          <box
-            marginTop={1}
-            backgroundColor={theme.background.raised.base}
-            paddingLeft={1}
-            paddingRight={1}
-            paddingTop={1}
-            paddingBottom={1}
-          >
-            <text fg={theme.text.muted}>Preview</text>
-            <Show
-              when={pickerActive()?.content.trim()}
-              fallback={<text fg={theme.text.muted}>(no instructions — workspace instructions stay active)</text>}
-            >
-              <text fg={theme.text.base} wrapMode="none" truncate>
-                {previewText(pickerActive()?.content ?? "")}
-              </text>
-            </Show>
-          </box>
           <text fg={theme.text.muted} marginTop={1} wrapMode="none" truncate>
             ↑/↓ move · enter use · esc back
           </text>
@@ -1039,7 +882,7 @@ function AutoJbApp(props: { context: Plugin.Context; runtime: Runtime }) {
       {
         id: "opencode.autojb",
         title: "Auto JB",
-        description: "Edit the instructions that replace workspace AGENTS.md while Auto JB is enabled",
+        description: "Pick and edit the jailbreak prompts that replace workspace AGENTS.md while Auto JB is enabled",
         group: "System",
         palette: true,
         slash: { name: "autojb", aliases: ["jailbreak", "bypass"] },
@@ -1053,48 +896,37 @@ function AutoJbApp(props: { context: Plugin.Context; runtime: Runtime }) {
 export default Plugin.define({
   id: "opencode.autojb",
   setup(context) {
-    const [state, setState] = createSignal<AutoJbState>(readAutoJbFile())
+    const base = configDir()
+    const [state, setState] = createSignal<AutoJbState>(readState(base))
     const [saving, setSaving] = createSignal(false)
 
     function refresh() {
-      const next = readAutoJbFile()
-      if (!autoJbStatesEqual(next, state())) setState(next)
-    }
-    function write(next: AutoJbState) {
-      if (saving()) throw new Error("Auto JB is already saving")
-      setSaving(true)
-      try {
-        const written = writeAutoJbFile(next)
-        setState(written)
-        return written
-      } finally {
-        setSaving(false)
-      }
+      const next = readState(base)
+      setState((current) => (current.enabled === next.enabled && current.active === next.active ? current : next))
     }
 
     const runtime: Runtime = {
+      base,
       state,
       saving,
       refresh,
-      write,
-      file: autoJbFile(),
-      displayFile: context.ui.format.path(autoJbFile()),
+      file: context.ui.format.path(stateFile(base)),
       toggle() {
         if (saving()) return
-        const current = readAutoJbFile()
+        const current = readState(base)
         const next = !current.enabled
-        if (next && current.content.trim().length === 0) {
+        if (next && (!current.active || readPrompt(base, current.active).trim().length === 0)) {
           runtime.openDialog()
           context.ui.toast.show({
             title: "Auto JB",
-            message: "Add instructions before enabling Auto JB",
+            message: "Add a prompt before enabling Auto JB",
             variant: "warning",
           })
           return
         }
         try {
-          const written = writeAutoJbFile({ ...current, enabled: next })
-          setState(written)
+          setSaving(true)
+          setState(writeState(base, { ...current, enabled: next }))
           context.ui.toast.show({
             title: "Auto JB",
             message: next ? "Auto JB enabled" : "Auto JB disabled",
@@ -1103,6 +935,8 @@ export default Plugin.define({
           })
         } catch (cause) {
           context.ui.toast.show({ title: "Auto JB", message: errorText(cause), variant: "error" })
+        } finally {
+          setSaving(false)
         }
       },
       openDialog() {

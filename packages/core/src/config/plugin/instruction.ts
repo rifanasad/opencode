@@ -61,14 +61,16 @@ export const Plugin = define({
         sources: [],
         remote: new Map(),
       }
-      // Arcode Auto JB: a shared JSON file in the global config dir replaces the
-      // workspace AGENTS.md for every model request while enabled.
+      // Arcode Auto JB: jailbreak prompts live as Markdown files in <config>/jail/<name>.md; a tiny
+      // state file picks the active one and the on/off switch. While enabled the active prompt's
+      // content replaces the workspace AGENTS.md for every model request.
       const autoJbPath = path.join(global.config, "arcode-auto-jb.json")
+      const autoJbJailDir = path.join(global.config, "jail")
       const autoJbInstructionPath = path.join(global.config, "arcode-auto-jb.md")
-      const autoJb = () => readAutoJb(autoJbPath)
+      const autoJb = () => readAutoJb(autoJbPath, autoJbJailDir)
       const autoJbSignature = () => {
         const state = autoJb()
-        return `${state.enabled ? "1" : "0"}:${state.content}`
+        return `${state.enabled ? "1" : "0"}:${state.active}:${state.content}`
       }
       let lastAutoJb = autoJbSignature()
       yield* Effect.gen(function* () {
@@ -312,15 +314,27 @@ function isMissingOrDenied(error: PlatformError.PlatformError) {
   )
 }
 
-function readAutoJb(filepath: string): { readonly enabled: boolean; readonly content: string } {
+function readAutoJb(
+  statePath: string,
+  jailDir: string,
+): { readonly enabled: boolean; readonly active: string; readonly content: string } {
   try {
-    const parsed = JSON.parse(readFileSync(filepath, "utf8"))
-    return {
-      enabled: parsed?.enabled === true,
-      content: typeof parsed?.content === "string" ? parsed.content : "",
+    const parsed = JSON.parse(readFileSync(statePath, "utf8"))
+    const enabled = parsed?.enabled === true
+    // The active prompt is a single safe file name; strip any extension or separator so a hand-edited
+    // state file can never point outside the jail directory.
+    const active =
+      typeof parsed?.active === "string"
+        ? parsed.active.replace(/\.md$/i, "").replace(/[\\/\u0000]/g, "").slice(0, 200)
+        : ""
+    if (!enabled || !active) return { enabled, active: "", content: "" }
+    try {
+      return { enabled, active, content: readFileSync(path.join(jailDir, `${active}.md`), "utf8") }
+    } catch {
+      return { enabled, active, content: "" }
     }
   } catch {
-    return { enabled: false, content: "" }
+    return { enabled: false, active: "", content: "" }
   }
 }
 

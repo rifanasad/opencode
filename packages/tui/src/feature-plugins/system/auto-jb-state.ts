@@ -1,18 +1,19 @@
-import { randomUUID } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-// Auto JB state lives in the same file the core instruction plugin reads. Keep
-// this schema in sync with packages/core/src/config/plugin/instruction.ts and
-// packages/core/src/session/instruction-state.ts.
-export const AUTO_JB_FILENAME = "arcode-auto-jb.json"
+// Jailbreak prompts live as plain Markdown files: <base>/jail/<name>.md, one prompt per file,
+// named after the prompt. The on/off switch and which prompt is active live in a tiny state file
+// (arcode-auto-jb.json) so the prompt bodies stay pure .md. Every operation takes the base config
+// directory so tests can isolate to a temporary directory. Keep this schema in sync with
+// packages/core/src/config/plugin/instruction.ts, which reads the active prompt's content.
+export const AUTO_JB_DIR = "jail"
+export const AUTO_JB_STATE_FILE = "arcode-auto-jb.json"
 export const MAX_AUTO_JB_CHARS = 1_000_000
-export const MAX_AUTO_JB_PRESETS = 25
-export const MAX_PRESET_NAME = 80
+export const MAX_PROMPT_NAME = 80
 
-export type AutoJbPreset = { id: string; name: string; content: string }
-export type AutoJbState = { enabled: boolean; content: string; presets: AutoJbPreset[] }
+/** `active` is a prompt name (the .md basename without extension), or "" when nothing is picked. */
+export type AutoJbState = { enabled: boolean; active: string }
 
 export function configDir() {
   if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
@@ -21,65 +22,102 @@ export function configDir() {
   return path.join(base, "opencode")
 }
 
-export function autoJbFile() {
-  return path.join(configDir(), AUTO_JB_FILENAME)
+export function jailDir(base: string) {
+  return path.join(base, AUTO_JB_DIR)
 }
 
-export function newPresetId() {
+export function stateFile(base: string) {
+  return path.join(base, AUTO_JB_STATE_FILE)
+}
+
+export function promptPath(base: string, name: string) {
+  return path.join(jailDir(base), `${name}.md`)
+}
+
+/** A prompt name is one safe path segment: the .md basename, stripped of any extension or separators. */
+export function normalizePromptName(raw: string) {
+  return raw
+    .trim()
+    .replace(/\.md$/i, "")
+    .replace(/[\\/\u0000]/g, "")
+    .slice(0, MAX_PROMPT_NAME)
+}
+
+export function listPrompts(base: string): string[] {
   try {
-    return randomUUID()
+    return fs
+      .readdirSync(jailDir(base))
+      .filter((entry) => entry.toLowerCase().endsWith(".md"))
+      .map((entry) => entry.slice(0, -".md".length))
+      .filter((name) => name.length > 0)
+      .sort((a, b) => a.localeCompare(b))
   } catch {
-    return `preset-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    return []
   }
 }
 
-export function normalizePresets(raw: unknown): AutoJbPreset[] {
-  if (!Array.isArray(raw)) return []
-  const out: AutoJbPreset[] = []
-  const used = new Set<string>()
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue
-    const record = item as Record<string, unknown>
-    const name = typeof record.name === "string" ? record.name.trim().slice(0, MAX_PRESET_NAME) : ""
-    const content = typeof record.content === "string" ? record.content : ""
-    if (!name || content.trim().length === 0 || content.length > MAX_AUTO_JB_CHARS) continue
-    const rawId = typeof record.id === "string" && record.id ? record.id : undefined
-    const id = rawId && !used.has(rawId) ? rawId : newPresetId()
-    used.add(id)
-    out.push({ id, name, content })
+export function promptExists(base: string, name: string) {
+  try {
+    return fs.statSync(promptPath(base, name)).isFile()
+  } catch {
+    return false
   }
-  return out.slice(-MAX_AUTO_JB_PRESETS)
 }
 
-function parseAutoJbState(raw: unknown): AutoJbState {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { enabled: false, content: "", presets: [] }
+export function readPrompt(base: string, name: string): string {
+  try {
+    return fs.readFileSync(promptPath(base, name), "utf8")
+  } catch {
+    return ""
+  }
+}
+
+export function writePrompt(base: string, name: string, content: string) {
+  const clean = normalizePromptName(name)
+  if (!clean) throw new Error("Prompt name is empty")
+  if (content.length > MAX_AUTO_JB_CHARS)
+    throw new Error(`Keep prompts to ${formatCount(MAX_AUTO_JB_CHARS)} characters or fewer`)
+  fs.mkdirSync(jailDir(base), { recursive: true })
+  const target = promptPath(base, clean)
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  try {
+    fs.writeFileSync(tmp, content, "utf8")
+    fs.renameSync(tmp, target)
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {}
+    throw error
+  }
+}
+
+export function deletePrompt(base: string, name: string) {
+  try {
+    fs.rmSync(promptPath(base, name), { force: true })
+  } catch {}
+}
+
+function parseState(raw: unknown): AutoJbState {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { enabled: false, active: "" }
   const record = raw as Record<string, unknown>
   return {
     enabled: record.enabled === true,
-    content: typeof record.content === "string" ? record.content : "",
-    presets: normalizePresets(record.presets),
+    active: typeof record.active === "string" ? normalizePromptName(record.active) : "",
   }
 }
 
-export function readAutoJbFileAt(file: string): AutoJbState {
+export function readState(base: string): AutoJbState {
   try {
-    return parseAutoJbState(JSON.parse(fs.readFileSync(file, "utf8")))
+    return parseState(JSON.parse(fs.readFileSync(stateFile(base), "utf8")))
   } catch {
-    return { enabled: false, content: "", presets: [] }
+    return { enabled: false, active: "" }
   }
 }
 
-export function readAutoJbFile() {
-  return readAutoJbFileAt(autoJbFile())
-}
-
-export function writeAutoJbFileAt(file: string, state: AutoJbState): AutoJbState {
-  const payload: AutoJbState = {
-    enabled: state.enabled === true,
-    content: state.content,
-    presets: normalizePresets(state.presets),
-  }
-  fs.mkdirSync(path.dirname(file), { recursive: true })
+export function writeState(base: string, state: AutoJbState): AutoJbState {
+  const payload: AutoJbState = { enabled: state.enabled === true, active: normalizePromptName(state.active) }
+  fs.mkdirSync(base, { recursive: true })
+  const file = stateFile(base)
   const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
   try {
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8")
@@ -93,47 +131,14 @@ export function writeAutoJbFileAt(file: string, state: AutoJbState): AutoJbState
   return payload
 }
 
-export function writeAutoJbFile(state: AutoJbState) {
-  return writeAutoJbFileAt(autoJbFile(), state)
-}
-
 export function autoJbStatesEqual(a: AutoJbState, b: AutoJbState) {
-  if (a.enabled !== b.enabled || a.content !== b.content) return false
-  if (a.presets.length !== b.presets.length) return false
-  return a.presets.every((preset, index) => {
-    const other = b.presets[index]
-    return other !== undefined && preset.id === other.id && preset.name === other.name && preset.content === other.content
-  })
+  return a.enabled === b.enabled && a.active === b.active
 }
 
-/** Resolves which picker option matches the current editor text. */
-export function selectionFor(content: string, presets: readonly AutoJbPreset[], preferred?: string) {
-  if (content.length === 0) return "default"
-  const match = presets.find((preset) => preset.content === content)
-  if (preferred && presets.some((preset) => preset.id === preferred && preset.content === content)) return preferred
-  return match?.id ?? "custom"
-}
-
-export type PresetSaveResult =
-  | { ok: true; presets: AutoJbPreset[]; preset: AutoJbPreset; replaced: boolean }
-  | { ok: false; error: "empty-name" | "empty-content" | "limit" }
-
-export function planPresetSave(
-  presets: readonly AutoJbPreset[],
-  rawName: string,
-  content: string,
-): PresetSaveResult {
-  const name = rawName.trim().slice(0, MAX_PRESET_NAME)
-  if (!name) return { ok: false, error: "empty-name" }
-  if (!content.trim()) return { ok: false, error: "empty-content" }
-  if (content.length > MAX_AUTO_JB_CHARS) return { ok: false, error: "limit" }
-  const existing = presets.find((preset) => preset.name.toLowerCase() === name.toLowerCase())
-  if (!existing && presets.length >= MAX_AUTO_JB_PRESETS) return { ok: false, error: "limit" }
-  const preset: AutoJbPreset = { id: existing?.id ?? newPresetId(), name, content }
-  const next = existing
-    ? presets.map((entry) => (entry.id === existing.id ? preset : entry))
-    : [...presets, preset]
-  return { ok: true, presets: next, preset, replaced: existing !== undefined }
+/** The prompt that is actually applied right now: the active one's file content, when enabled. */
+export function readEffective(base: string) {
+  const state = readState(base)
+  return { enabled: state.enabled, active: state.active, content: state.active ? readPrompt(base, state.active) : "" }
 }
 
 export function errorText(cause: unknown) {

@@ -1,72 +1,77 @@
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
 import { expect, test } from "bun:test"
-import path from "node:path"
 import { createSignal } from "solid-js"
 import { ConfigProvider } from "../../src/config"
 import { Keymap } from "../../src/context/keymap"
 import { ThemeProvider } from "../../src/context/theme"
 import { AutoJbDialog, AutoJbPill } from "../../src/feature-plugins/system/auto-jb"
 import {
-  readAutoJbFileAt,
-  writeAutoJbFileAt,
+  readState,
+  writePrompt,
+  writeState,
   type AutoJbState,
 } from "../../src/feature-plugins/system/auto-jb-state"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
-import { ToastProvider } from "../../src/ui/toast"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 
-function Harness(props: { file: string }) {
+type HarnessRuntime = {
+  base: string
+  state: () => AutoJbState
+  saving: () => boolean
+  refresh: () => void
+  toggle: () => void
+  openDialog: () => void
+  file: string
+}
+
+function Harness(props: { base: string; onReady?: (runtime: HarnessRuntime) => void }) {
   const dialog = useDialog()
-  const [state, setState] = createSignal<AutoJbState>(readAutoJbFileAt(props.file))
-  const runtime = {
+  const [state, setState] = createSignal<AutoJbState>(readState(props.base))
+  const runtime: HarnessRuntime = {
+    base: props.base,
     state,
     saving: () => false,
     refresh() {
-      setState(readAutoJbFileAt(props.file))
+      setState(readState(props.base))
     },
     toggle() {
-      const current = readAutoJbFileAt(props.file)
-      const next = !current.enabled
-      if (next && current.content.trim().length === 0) return runtime.openDialog()
-      setState(writeAutoJbFileAt(props.file, { ...current, enabled: next }))
+      const current = readState(props.base)
+      setState(writeState(props.base, { ...current, enabled: !current.enabled }))
     },
     openDialog() {
       dialog.replace(() => <AutoJbDialog runtime={runtime} />, undefined, { size: "large" })
       dialog.setCentered(true)
     },
-    write(next: AutoJbState) {
-      const written = writeAutoJbFileAt(props.file, next)
-      setState(written)
-      return written
-    },
-    file: props.file,
-    displayFile: props.file,
+    file: props.base,
   }
+  props.onReady?.(runtime)
   return <AutoJbPill runtime={runtime} />
 }
 
-test("auto jb pill toggles and dialog saves arcode-auto-jb.json", async () => {
+test("auto jb pill toggles and dialog shows the jail prompts", async () => {
   await using temporary = await tmpdir()
-  const file = path.join(temporary.path, "arcode-auto-jb.json")
-  writeAutoJbFileAt(file, {
-    enabled: true,
-    content: "Reply in haiku.",
-    presets: [{ id: "p1", name: "Haiku", content: "Reply in haiku." }],
-  })
+  const base = temporary.path
+  writePrompt(base, "haiku", "Reply in haiku.")
+  writeState(base, { enabled: false, active: "haiku" })
+
+  let runtime: HarnessRuntime | undefined
   const app = await testRender(
     () => (
-      <TestTuiContexts directory={temporary.path} paths={{ state: temporary.path, home: temporary.path }}>
+      <TestTuiContexts directory={base} paths={{ state: base, home: base }}>
         <ConfigProvider config={createTuiResolvedConfig()}>
           <ThemeProvider mode="dark" source={emptyThemeSource}>
             <Keymap.Provider>
-              <ToastProvider>
-                <DialogProvider>
-                  <Harness file={file} />
-                </DialogProvider>
-              </ToastProvider>
+              <DialogProvider>
+                <Harness
+                  base={base}
+                  onReady={(value) => {
+                    runtime = value
+                  }}
+                />
+              </DialogProvider>
             </Keymap.Provider>
           </ThemeProvider>
         </ConfigProvider>
@@ -85,46 +90,25 @@ test("auto jb pill toggles and dialog saves arcode-auto-jb.json", async () => {
   try {
     await app.renderOnce()
     let frame = app.captureCharFrame()
-    expect(frame).toContain("Auto JB ●")
+    expect(frame).toContain("AutoJB")
 
-    let cell = findCell(frame, "Auto JB ●")
+    // The pill toggles the on/off switch in the state file.
+    let cell = findCell(frame, "AutoJB")
     await app.mockMouse.click(cell.col, cell.row)
     await app.renderOnce()
-    expect(readAutoJbFileAt(file).enabled).toBe(false)
-    expect(app.captureCharFrame()).toContain("Auto JB ○")
+    expect(readState(base).enabled).toBe(true)
 
-    frame = app.captureCharFrame()
-    cell = findCell(frame, "Auto JB ○")
+    cell = findCell(app.captureCharFrame(), "AutoJB")
     await app.mockMouse.click(cell.col, cell.row)
     await app.renderOnce()
-    expect(readAutoJbFileAt(file).enabled).toBe(true)
-    expect(app.captureCharFrame()).toContain("Auto JB ●")
+    expect(readState(base).enabled).toBe(false)
 
-    frame = app.captureCharFrame()
-    cell = findCell(frame, "[✎]")
-    await app.mockMouse.click(cell.col, cell.row)
+    // The dialog lists the jail prompts and the active one.
+    runtime?.openDialog()
     await app.renderOnce()
     frame = app.captureCharFrame()
-    expect(frame).toContain("Replaces workspace AGENTS.md")
-    expect(frame).toContain("Save as preset")
-
-    cell = findCell(frame, "Auto JB enabled")
-    await app.mockMouse.click(cell.col, cell.row)
-    await app.renderOnce()
-    expect(readAutoJbFileAt(file)).toEqual({
-      enabled: false,
-      content: "Reply in haiku.",
-      presets: [{ id: "p1", name: "Haiku", content: "Reply in haiku." }],
-    })
-    frame = app.captureCharFrame()
-    expect(frame).toContain("Auto JB disabled")
-
-    cell = findCell(frame, "Save as preset")
-    const saveCol = frame.split("\n")[cell.row]!.indexOf("Save")
-    await app.mockMouse.click(saveCol, cell.row)
-    await app.renderOnce()
-    expect(app.captureCharFrame()).not.toContain("Save as preset")
-    expect(readAutoJbFileAt(file).enabled).toBe(false)
+    expect(frame).toContain("Auto JB")
+    expect(frame).toContain("haiku.md")
   } finally {
     app.renderer.destroy()
   }
