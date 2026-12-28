@@ -10,7 +10,9 @@ import { Permission } from "../../permission.js"
 export const name = "skill"
 
 export const Input = Schema.Struct({
-  id: Skill.ID.annotate({ description: "The ID of an available skill or a skill explicitly referenced by the user" }),
+  id: Skill.ID.annotate({
+    description: "The exact skill ID from <available_skills>, or the ID of a skill the user explicitly references",
+  }),
 })
 
 export const Output = Schema.Struct({
@@ -18,9 +20,10 @@ export const Output = Schema.Struct({
   content: Schema.String,
 })
 export const description = [
-  "Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description.",
+  "Load a specialized skill's full instructions and resources into the current conversation.",
   "",
-  "The skill ID must match an available skill or a skill explicitly referenced by the user.",
+  "Before starting a task, check the available skills list in the system prompt and load every skill whose description matches the work. Matching skills provide required guidance that must be loaded before acting.",
+  "Use the exact <id> value from <available_skills>, or the ID of a skill the user explicitly references.",
 ].join("\n")
 
 export const toModelOutput = Skill.toModelOutput

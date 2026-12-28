@@ -19,7 +19,7 @@ description: Prepare release notes, version bumps, and GitHub releases
 4. Run `scripts/changelog.ts` only after the user approves the version.
 ```
 
-OpenCode advertises this skill when it is relevant. The agent can then load its instructions with the `skill` tool instead of adding every skill to every prompt.
+OpenCode lists each skill by ID, name, and description in the model's system prompt. The agent loads the full instructions with the `skill` tool when the task matches its description, so skill bodies are not added to every prompt.
 
 ## Create
 
@@ -184,9 +184,9 @@ Avoid duplicate IDs unless you intend to override an earlier skill.
 
 ## Loading
 
-At each model step, OpenCode lists permitted skills that have a description and do not set `opencode/autoinvoke` to `false`. The list includes only the ID, name, and description, not the full Markdown body.
+At each model step, OpenCode injects permitted skills that have a description and do not set `opencode/autoinvoke` to `false` into the system prompt as `<available_skills>`. The list includes only the ID, name, and description, not the full Markdown body.
 
-The model loads a skill by calling the `skill` tool with its exact ID:
+The model is instructed to scan `<available_skills>` before starting work and load every skill whose description matches the task by calling the `skill` tool with its exact ID:
 
 ```json title="skill tool input"
 {

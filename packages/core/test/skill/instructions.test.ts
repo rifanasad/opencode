@@ -61,7 +61,9 @@ describe("SkillInstructions", () => {
       expect(initialized.text).toBe(
         [
           "Skills provide specialized instructions and workflows for specific tasks.",
-          "Use the skill tool to load a skill when a task matches its description.",
+          "Before starting a task, check the available skills below and load every skill whose description matches the work. A relevant skill is required guidance, not an optional reference.",
+          "Load every matching skill, not just the closest one; multiple skills often apply to the same task. Skip a skill only when its description is clearly unrelated.",
+          "Load skills with the skill tool using the exact <id> from <available_skills> before acting, then follow their instructions.",
           "The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.",
           "<available_skills>",
           "  <skill>",
