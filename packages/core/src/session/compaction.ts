@@ -186,18 +186,18 @@ const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may om
 - [decisions already made and why, or "(none)"]
 
 ## Work State
-Break the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.
+Break the objective into smaller goals and report the latest verified status of each: completed, active, or blocked.
 ### Completed
-- [goals that have been completed; otherwise "(none)"]
+- [goals that are completed and verified; otherwise "(none)"]
 
 ### Active
-- [goals currently being worked on; otherwise "(none)"]
+- [goals currently being worked on and their latest concrete state; otherwise "(none)"]
 
 ### Blocked
-- [anything blocking progress, and why; otherwise "(none)"]
+- [anything blocking progress, why, and what would unblock it; otherwise "(none)"]
 
 ## Next Move
-1. [ordered list of next actions, or "(none)"]
+1. [ordered, concrete next actions that follow from the latest history and continue the remaining work, or "(none)" if the task is complete]
 
 ## Relevant Files
 List the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write "(none)".
@@ -211,8 +211,12 @@ const SUMMARY_RULES = `Rules:
 - Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.
 - Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.
 - Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.
+- Mark verified results as verified. Do not present planned, assumed, or unverified outcomes as facts.
+- When sources conflict, the latest direct evidence wins. Do not carry forward a status claim that newer evidence contradicts.
+- \`## Next Move\` entries must be concrete actions that continue from the latest state, not restatements of goals or status.
 - Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.
 - Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.
+- Drop details that no longer affect the current work, including superseded plans, abandoned approaches, and resolved errors.
 - Do not mention the summary process or that context was compacted.`
 
 export const buildPrompt = (update: boolean, legacy = false) => {
@@ -241,8 +245,9 @@ export const buildPrompt = (update: boolean, legacy = false) => {
           "The existing checkpoint was written with an earlier format that recorded far more detail than this one asks for. Rewrite it at the level of detail described below rather than carrying its detail forward. Keep its requirements, decisions, and open questions; they came from earlier conversation with the user.",
         ]
       : []),
-    "Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.",
-    "Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.",
+    "Newer history always takes precedence over the existing checkpoint. Re-check every status line in the existing checkpoint against the newer history and latest evidence: update, correct, or remove anything that is contradicted, superseded, resolved, or stale. Do not copy an old status forward when newer evidence changes it.",
+    "Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed and verified work to Completed, remove resolved blockers and answered questions, update Active entries to the latest concrete state, and make Next Move contain only actionable steps that follow from the newest history. Preserve unresolved or pending work.",
+    "Prune details that no longer affect current work, including superseded plans, abandoned approaches, and resolved errors. Keep the summary concise and focused on what the next agent needs to continue.",
     "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>` wrapper tags from the previous checkpoint.",
     ...shared,
   ].join("\n\n")

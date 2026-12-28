@@ -369,6 +369,23 @@ test("compaction prompts prohibit task execution", () => {
     expect(SessionCompaction.buildPrompt(update)).toContain("Do not continue the task or call tools")
 })
 
+test("compaction update prompt reconciles stale checkpoint state with newer evidence", () => {
+  const prompt = SessionCompaction.buildPrompt(true)
+  expect(prompt).toContain("Re-check every status line in the existing checkpoint")
+  expect(prompt).toContain("Do not copy an old status forward")
+  expect(prompt).toContain("Prune details that no longer affect current work")
+})
+
+test("compaction prompts require verified status and actionable next moves", () => {
+  for (const update of [false, true]) {
+    const prompt = SessionCompaction.buildPrompt(update)
+    expect(prompt).toContain("Mark verified results as verified")
+    expect(prompt).toContain("latest direct evidence wins")
+    expect(prompt).toContain("not restatements of goals or status")
+    expect(prompt).toContain("ordered, concrete next actions")
+  }
+})
+
 it.effect("auto compaction estimates current content against the buffered prompt ceiling", () =>
   Effect.gen(function* () {
     const compaction = yield* SessionCompaction.Service
