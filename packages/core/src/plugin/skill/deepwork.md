@@ -8,7 +8,7 @@
 
 DeepWork is a disciplined, resumable workflow for substantial engineering work. It combines adaptive planning, deep research and verification, TDD where it fits, independent review, and a single project-scoped progress file. Use it for work that spans multiple files, steps, or sessions. For a trivial one-step edit, do the work directly and skip the ceremony.
 
-The entry points are the `/deepwork` command and the `@deepwork` skill mention. Both activate this skill. `/deepwork` with no arguments starts a new run or resumes an existing one; arguments may describe the objective or name a mode (`resume`, `status`, `review`).
+The entry points are the `/deepwork` command and the `@deepwork` skill mention. Both activate this skill. `/deepwork <objective>` creates `.deepwork/runs/<RUN_ID>/PROGRESS.md` from the template and starts executing this workflow immediately; `/deepwork` or `/deepwork resume` resumes the most recently updated active run, `status` lists runs, and `review` enters the Testing + Independent Review stage for the latest run.
 
 ## Non-negotiable rules
 

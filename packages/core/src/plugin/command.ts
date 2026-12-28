@@ -1,16 +1,19 @@
 export * as CommandPlugin from "./command.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Effect, Stream } from "effect"
 import { Bus } from "../bus.js"
 import { Command } from "../command.js"
 import { Location } from "../location.js"
 import { Mcp } from "../mcp/index.js"
 import { Skill } from "../skill.js"
+import { DeepWork } from "./command/deepwork.js"
 import PROMPT_INITIALIZE from "./command/initialize.txt"
 import PROMPT_REVIEW from "./command/review.txt"
 
 const DEEPWORK_SKILL = Skill.ID.make("deepwork")
+const DEEPWORK_USAGE = "Usage: /deepwork <objective> | resume | status | review"
 
 export const Plugin = define({
   id: "opencode.command",
@@ -18,6 +21,7 @@ export const Plugin = define({
     const location = yield* Location.Service
     const mcp = yield* Mcp.Service
     const bus = yield* Bus.Service
+    const fs = yield* FSUtil.Service
     const loaded = { prompts: [] as Mcp.Prompt[] }
     yield* bus.subscribe(Mcp.PromptsChanged).pipe(
       Stream.runForEach(() =>
@@ -48,24 +52,74 @@ export const Plugin = define({
               .pipe(Effect.asVoid),
         })
       }
-      // DeepWork is entered through this command and uses the built-in DeepWork skill's
-      // methodology directly; the command only attaches the skill, so the workflow lives in one place.
+      // DeepWork owns the run directory and PROGRESS.md on disk, then hands the model a directive
+      // that executes the built-in skill's workflow instead of just attaching the skill text.
       editor.add({
         name: "deepwork",
         description: "start or resume a DeepWork run",
         execute: (input) =>
-          ctx.session
-            .prompt({
-              ...input.prompt,
-              sessionID: input.sessionID,
-              text: input.prompt.text.trim() || "Start or resume a DeepWork run for this project.",
-              skills: [
-                ...(input.prompt.skills ?? []).filter((skill) => skill.id !== DEEPWORK_SKILL),
-                { id: DEEPWORK_SKILL },
-              ],
-              delivery: input.delivery,
-            })
-            .pipe(Effect.asVoid),
+          Effect.gen(function* () {
+            const project = location.project.directory
+            const text = unquote(input.prompt.text.trim())
+            const control = text.toLowerCase()
+            const runs = yield* DeepWork.list(fs, project)
+            const prompt = (message: string) =>
+              ctx.session
+                .prompt({
+                  ...input.prompt,
+                  sessionID: input.sessionID,
+                  text: message,
+                  skills: attachDeepwork(input.prompt.skills),
+                  delivery: input.delivery,
+                })
+                .pipe(Effect.asVoid)
+
+            if (control === "status") {
+              const summary = DeepWork.describe(project, runs)
+              yield* ctx.session.synthetic({
+                sessionID: input.sessionID,
+                text: summary,
+                description: summary,
+                metadata: { source: "deepwork" },
+                resume: false,
+              })
+              return
+            }
+
+            if (control === "" || control === "resume") {
+              const run = DeepWork.active(runs)
+              if (!run)
+                return yield* Effect.fail(
+                  new Error(
+                    control === ""
+                      ? `No active DeepWork run in ${project}. Start one with /deepwork <objective>.\n${DEEPWORK_USAGE}`
+                      : `No active DeepWork run to resume in ${project}. Start one with /deepwork <objective>.`,
+                  ),
+                )
+              yield* prompt(DeepWork.resume(run))
+              return
+            }
+
+            if (control === "review") {
+              const run = DeepWork.active(runs) ?? runs[0]
+              if (!run)
+                return yield* Effect.fail(
+                  new Error(`No DeepWork run to review in ${project}. Start one with /deepwork <objective>.`),
+                )
+              yield* prompt(DeepWork.review(run))
+              return
+            }
+
+            const run = yield* DeepWork.create(fs, project, text).pipe(
+              Effect.mapError(
+                (error) =>
+                  new Error(
+                    `Failed to create DeepWork run: ${error instanceof Error ? error.message : String(error)}`,
+                  ),
+              ),
+            )
+            yield* prompt(DeepWork.kickoff(run))
+          }).pipe(Effect.asVoid),
       })
       for (const prompt of loaded.prompts) {
         const name = mcpCommandName(prompt.server, prompt.name)
@@ -123,6 +177,16 @@ function append(template: string, input: string) {
   const value = input.trim()
   if (template.includes("$ARGUMENTS")) return template.replaceAll("$ARGUMENTS", () => value)
   return [template, value].filter(Boolean).join("\n\n")
+}
+
+function attachDeepwork(skills: Command.Invocation["prompt"]["skills"]) {
+  return [...(skills ?? []).filter((skill) => skill.id !== DEEPWORK_SKILL), { id: DEEPWORK_SKILL }]
+}
+
+// `/deepwork "Ship the release"` and `/deepwork Ship the release` name the same objective or mode.
+function unquote(text: string) {
+  const quoted = /^(["'“‘])([\s\S]*)(["'”’])$/.exec(text)
+  return quoted?.[2]?.trim() ?? text
 }
 
 function promptMessageText(content: Mcp.PromptResult["messages"][number]["content"]) {
