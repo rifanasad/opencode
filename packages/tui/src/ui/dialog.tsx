@@ -129,7 +129,7 @@ export function DialogHeader(
   props: ParentProps<{
     title?: JSX.Element
     titleView?: JSX.Element
-    closeLabel?: string
+    closeLabel?: string | false
     onClose?: () => void
     gap?: number
     /** Muted line below the title. Shown only under the "new-designs" experiment. */
@@ -147,9 +147,11 @@ export function DialogHeader(
         </text>
       )}
       {props.children}
-      <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.clear)()}>
-        {props.closeLabel ?? "esc"}
-      </text>
+      {props.closeLabel === false ? null : (
+        <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.dismiss)()}>
+          {props.closeLabel ?? "esc"}
+        </text>
+      )}
     </box>
   )
   return (
@@ -416,6 +418,7 @@ function init() {
       element: () => JSX.Element
       onClose?: () => void
       key?: unknown
+      dismissible?: () => boolean
     }[],
     size: "medium" as DialogSize,
     centered: false,
@@ -425,6 +428,7 @@ function init() {
 
   const renderer = useRenderer()
   const keymap = Keymap.use()
+  const canDismiss = () => store.stack.at(-1)?.dismissible?.() !== false
 
   createEffect(() => {
     if (store.stack.length === 0) return
@@ -464,6 +468,7 @@ function init() {
             renderer.clearSelection()
             return
           }
+          if (!canDismiss()) return
           const current = store.stack.at(-1)
           current?.onClose?.()
           setStore("stack", store.stack.slice(0, -1))
@@ -485,6 +490,7 @@ function init() {
             else editor.setText("")
             return
           }
+          if (!canDismiss()) return
           const current = store.stack.at(-1)
           current?.onClose?.()
           setStore("stack", store.stack.slice(0, -1))
@@ -494,21 +500,31 @@ function init() {
     ],
   }))
 
+  const clear = () => {
+    for (const item of store.stack) {
+      if (item.onClose) item.onClose()
+    }
+    batch(() => {
+      setStore("size", "medium")
+      setStore("centered", false)
+      setStore("fit", false)
+      setStore("tight", false)
+      setStore("stack", [])
+    })
+    refocus()
+  }
+
   return {
-    clear() {
-      for (const item of store.stack) {
-        if (item.onClose) item.onClose()
-      }
-      batch(() => {
-        setStore("size", "medium")
-        setStore("centered", false)
-        setStore("fit", false)
-        setStore("tight", false)
-        setStore("stack", [])
-      })
-      refocus()
+    clear,
+    dismiss() {
+      if (!canDismiss()) return
+      clear()
     },
-    replace(input: () => JSX.Element, onClose?: () => void, options?: { key?: unknown; size?: DialogSize }) {
+    replace(
+      input: () => JSX.Element,
+      onClose?: () => void,
+      options?: { key?: unknown; size?: DialogSize; dismissible?: () => boolean },
+    ) {
       if (store.stack.length === 0) {
         focus = renderer.currentFocusedRenderable
         focus?.blur()
@@ -526,6 +542,7 @@ function init() {
             element: input,
             onClose,
             key: options?.key,
+            dismissible: options?.dismissible,
           },
         ])
       })
@@ -597,7 +614,7 @@ export function DialogProvider(props: ParentProps) {
       >
         <Show when={value.stack.length}>
           <Dialog
-            onClose={() => value.clear()}
+            onClose={() => value.dismiss()}
             size={value.size}
             centered={value.centered}
             fit={value.fit}

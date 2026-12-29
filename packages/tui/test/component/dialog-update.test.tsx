@@ -1,13 +1,13 @@
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
 import { expect, test } from "bun:test"
-import { createSignal, onCleanup } from "solid-js"
+import { createSignal, onCleanup, onMount } from "solid-js"
 import { DialogUpdate } from "../../src/component/dialog-update"
 import { ConfigProvider, type Info as ConfigInfo, type Interface as ConfigInterface } from "../../src/config"
 import type { UpdateState } from "../../src/context/update-notification"
 import { Keymap } from "../../src/context/keymap"
 import { ThemeProvider } from "../../src/context/theme"
-import { DialogProvider } from "../../src/ui/dialog"
+import { DialogProvider, useDialog } from "../../src/ui/dialog"
 import { ToastProvider } from "../../src/ui/toast"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
@@ -109,6 +109,76 @@ function ModalUpdate(props: Parameters<typeof DialogUpdate>[0]) {
   onCleanup(Keymap.use().mode.push("modal"))
   return <DialogUpdate {...props} />
 }
+
+function StackedUpdate(props: Parameters<typeof DialogUpdate>[0] & { dismissible?: () => boolean }) {
+  const dialog = useDialog()
+  onMount(() =>
+    dialog.replace(
+      () => (
+        <DialogUpdate
+          check={props.check}
+          state={props.state}
+          skip={props.skip}
+          install={props.install}
+          restart={props.restart}
+        />
+      ),
+      undefined,
+      { dismissible: props.dismissible },
+    ),
+  )
+  return null
+}
+
+test("escape keeps the update dialog open while an install is running", async () => {
+  await using temporary = await tmpdir()
+  const [state, setState] = createSignal<UpdateState>({ type: "available", version: "2.0.0" })
+  const app = await testRender(
+    () => (
+      <TestTuiContexts directory={temporary.path} paths={{ state: temporary.path }}>
+        <ConfigProvider config={createTuiResolvedConfig()}>
+          <ThemeProvider mode="dark" source={emptyThemeSource}>
+            <Keymap.Provider>
+              <ToastProvider>
+                <DialogProvider>
+                  <StackedUpdate
+                    state={state}
+                    skip={() => {}}
+                    install={() => Promise.resolve()}
+                    restart={() => {}}
+                    dismissible={() => state().type !== "installing"}
+                  />
+                </DialogProvider>
+              </ToastProvider>
+            </Keymap.Provider>
+          </ThemeProvider>
+        </ConfigProvider>
+      </TestTuiContexts>
+    ),
+    { width: 80, height: 24, kittyKeyboard: true },
+  )
+
+  try {
+    app.renderer.start()
+    await app.waitForFrame((frame) => frame.includes("Update available") && frame.includes("Update"))
+    setState({ type: "installing", version: "2.0.0" })
+    await app.waitForFrame(
+      (frame) => frame.includes("Updating OpenCode") && frame.includes("Installing OpenCode 2.0.0"),
+    )
+    expect(app.captureCharFrame()).not.toContain("esc")
+
+    app.mockInput.pressEscape()
+    await app.waitForFrame((frame) => frame.includes("Installing OpenCode 2.0.0"))
+    expect(app.captureCharFrame()).toContain("Installing OpenCode 2.0.0")
+
+    setState({ type: "failed", message: "Update failed" })
+    await app.waitForFrame((frame) => frame.includes("Update failed"))
+    app.mockInput.pressEscape()
+    await app.waitForFrame((frame) => !frame.includes("Update failed") && !frame.includes("Update available"))
+  } finally {
+    app.renderer.destroy()
+  }
+})
 
 test("auto update toggle persists to config as update policy", async () => {
   await using temporary = await tmpdir()

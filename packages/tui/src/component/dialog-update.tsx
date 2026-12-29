@@ -120,6 +120,7 @@ export function DialogUpdate(props: {
                 ? "Update available"
                 : "Update"
           }
+          closeLabel={state().type === "installing" ? false : undefined}
         />
       }
       buttons={

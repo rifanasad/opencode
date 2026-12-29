@@ -137,15 +137,19 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
       if (known && active?.type !== "installing" && !(active?.type === "installed" && active.version === known.version))
         setState({ type: known.type, version: known.version })
       const status = state()?.type
-      dialog.replace(() => (
-        <DialogUpdate
-          check={status === undefined || status === "failed" ? check : undefined}
-          state={state}
-          skip={dismiss}
-          install={install}
-          restart={restart}
-        />
-      ))
+      dialog.replace(
+        () => (
+          <DialogUpdate
+            check={status === undefined || status === "failed" ? check : undefined}
+            state={state}
+            skip={dismiss}
+            install={install}
+            restart={restart}
+          />
+        ),
+        undefined,
+        { dismissible: () => state()?.type !== "installing" },
+      )
     }
 
     onMount(() => {
