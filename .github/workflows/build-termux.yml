@@ -31,7 +31,7 @@ jobs:
         timeout-minutes: 30
         run: bunx turbo typecheck:tsc --filter=@opencode/core --filter=@opencode/cli --filter=@opencode/tui --concurrency=3
 
-      - name: Core DeepWork and Goal tests
+      - name: Core skill, command and Goal tests
         run: bun run test test/plugin/skill.test.ts test/plugin/command.test.ts test/plugin/goal.test.ts
         working-directory: packages/core
 

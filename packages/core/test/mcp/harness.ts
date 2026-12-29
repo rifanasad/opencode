@@ -26,7 +26,6 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Skill } from "@opencode/core/skill"
 import { State } from "@opencode/core/state"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { FSUtil } from "@opencode/util/fs-util"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Duration, absurd, Context, Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect"
 import { Image } from "@opencode/core/image"
@@ -149,7 +148,7 @@ const plugins = (config: boolean) =>
         )
       }),
     ),
-    deps: [Bus.node, Config.node, Mcp.node, Skill.node, Command.node, Location.node, FSUtil.node],
+    deps: [Bus.node, Config.node, Mcp.node, Skill.node, Command.node, Location.node],
   })
 
 export interface Configuration {

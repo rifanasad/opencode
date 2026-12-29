@@ -15,20 +15,16 @@ import { Global } from "@opencode/util/global"
 import os from "os"
 import opencodeContent from "./skill/opencode.md" with { type: "text" }
 import reportContent from "./skill/report.md" with { type: "text" }
-import deepworkContent from "./skill/deepwork.md" with { type: "text" }
 import apiContent from "./skill/opencode-api.md" with { type: "text" }
 import { files } from "./skill/opencode/api.js"
 
 export const OpencodeContent = opencodeContent
 export const ReportContent = reportContent
-export const DeepworkContent = deepworkContent
 
 export const OpencodeDescription =
   "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app."
 const REPORT_DESCRIPTION =
   "Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI."
-export const DeepworkDescription =
-  "Use for substantial, multi-step, or resumable engineering work that needs adaptive planning, research, implementation, testing, independent review, and a single project-scoped progress file at .deepwork/runs/<RUN_ID>/PROGRESS.md. Also triggers on /deepwork and @deepwork."
 
 export const Plugin = define({
   id: "opencode.skill",
@@ -68,15 +64,6 @@ export const Plugin = define({
           description: REPORT_DESCRIPTION,
           path: AbsolutePath.make("skill://report/SKILL.md"),
           content: reportContent,
-        }),
-      )
-      editor.add(
-        Skill.Info.make({
-          id: Skill.ID.make("deepwork"),
-          name: Skill.Name.make("DeepWork"),
-          description: DeepworkDescription,
-          path: AbsolutePath.make("skill://deepwork/SKILL.md"),
-          content: deepworkContent,
         }),
       )
     })
