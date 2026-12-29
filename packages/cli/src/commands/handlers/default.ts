@@ -3,7 +3,7 @@ import { Global } from "@opencode/util/global"
 import { Commands } from "../commands"
 import { Runtime } from "../../framework/runtime"
 import { Config } from "../../config"
-import { Context, Effect, FileSystem, Option, Queue, Schedule, Semaphore } from "effect"
+import { Context, Effect, FileSystem, Option, Queue, Semaphore } from "effect"
 import { CliError } from "effect/cli"
 import { ServerConnection } from "../../services/server-connection"
 import { ServiceConfig } from "../../services/service-config"
@@ -96,7 +96,7 @@ export default Runtime.handler(Commands, (input) =>
           }),
         ),
         checking.withPermits(1),
-        Effect.repeat(Schedule.spaced("10 minutes")),
+        // Check once per launch; `/update` triggers additional checks on demand.
         Effect.forkScoped({ startImmediately: true }),
       )
     preflight.loading()
