@@ -49,6 +49,7 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
     const isUpdateDialogOpen = () => dialog.key === UPDATE_DIALOG_KEY
 
     const showDialog = () => {
+      console.error("[dbg] showDialog", state()?.type, "offered=", offeredVersion, "depth=", dialog.stack.length, "key=", dialog.key)
       if (!props.updater) return
       const current = state()
       // Presenting an installed result marks it offered, so closing it with Later or escape does not reopen it.
@@ -81,6 +82,7 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
     // An installed update waits for an explicit Restart or Later. Never interrupt another dialog;
     // the effect below presents the result as soon as the user returns to an empty dialog stack.
     const presentInstalled = (version: string) => {
+      console.error("[dbg] presentInstalled", version, "open=", isUpdateDialogOpen(), "depth=", dialog.stack.length)
       epilogue.updatedVersion(version)
       setState({ type: "installed", version })
       if (isUpdateDialogOpen()) offeredVersion = version
@@ -89,6 +91,7 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
     createEffect(() => {
       const current = state()
       const depth = dialog.stack.length
+      console.error("[dbg] effect", current?.type, "depth=", depth, "offered=", offeredVersion)
       if (!props.updater || current?.type !== "installed") return
       if (offeredVersion === current.version || depth > 0) return
       offeredVersion = current.version
@@ -137,10 +140,14 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
       setState({ type: "installing", version })
       await updater.apply(version).then(
         () => {
+          console.error("[dbg] apply resolved", version)
           noteInstalled(version)
           presentInstalled(version)
         },
-        (error) => setState({ type: "failed", message: errorMessage(error) }),
+        (error) => {
+          console.error("[dbg] apply rejected", error)
+          setState({ type: "failed", message: errorMessage(error) })
+        },
       )
     }
 
