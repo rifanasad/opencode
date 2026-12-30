@@ -212,6 +212,48 @@ modelPreferenceIt.effect("filters models by recent history and free tier", () =>
           },
         ]
       })
+      const kiloID = Provider.ID.make("kilo")
+      editor.update(kiloID, (provider) => {
+        provider.name = "Kilo"
+        provider.activation = "enabled"
+      })
+      editor.models.update(kiloID, Model.ID.make("kilo-auto/free"), (model) => {
+        model.name = "Kilo Auto Free"
+        model.time.released = 175
+      })
+      editor.models.update(kiloID, Model.ID.make("reflection/beam-contributor"), (model) => {
+        model.name = "Beam Contributor"
+        model.time.released = 160
+        model.cost = [
+          {
+            input: Money.USDPerMillionTokens.zero,
+            output: Money.USDPerMillionTokens.zero,
+            cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+          },
+        ]
+      })
+      editor.models.update(kiloID, Model.ID.make("openrouter/auto"), (model) => {
+        model.name = "OpenRouter Auto"
+        model.time.released = 140
+        model.cost = [
+          {
+            input: Money.USDPerMillionTokens.zero,
+            output: Money.USDPerMillionTokens.zero,
+            cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+          },
+        ]
+      })
+      editor.models.update(kiloID, Model.ID.make("kilo-auto/paid"), (model) => {
+        model.name = "Kilo Auto Paid"
+        model.time.released = 120
+        model.cost = [
+          {
+            input: Money.USDPerMillionTokens.make(1),
+            output: Money.USDPerMillionTokens.make(2),
+            cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+          },
+        ]
+      })
     })
     yield* OpenCodeTools.Plugin.effect(pluginHost)
     const session = yield* sessions.create({
@@ -264,10 +306,17 @@ modelPreferenceIt.effect("filters models by recent history and free tier", () =>
     expect(page.next).toBe(1)
     expect(ids(yield* run({ recent: true, free: true }))).toEqual(["opencode/preview-free"])
 
-    // Free includes OpenCode free-tier names and zero-priced models, but not missing prices or paid models.
+    // Free includes OpenCode and Kilo free-tier names and zero-priced models, but not missing prices or paid models.
     const free = yield* run({ free: true })
-    expect(ids(free)).toEqual(["opencode/big-pickle", "opencode/preview-free", "opencode/zero-priced"])
-    expect(free.total).toBe(3)
+    expect(ids(free)).toEqual([
+      "kilo/kilo-auto/free",
+      "kilo/reflection/beam-contributor",
+      "opencode/big-pickle",
+      "opencode/preview-free",
+      "opencode/zero-priced",
+    ])
+    expect(free.total).toBe(5)
+    expect(ids(yield* run({ provider: "kilo", free: true, query: "auto" }))).toEqual(["kilo/kilo-auto/free"])
     expect(ids(yield* run({ provider: "opencode", free: true, query: "paid" }))).toEqual([])
   }),
 )

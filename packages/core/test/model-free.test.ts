@@ -27,7 +27,11 @@ const local = Model.ID.make("local")
 const other = Provider.ID.make("other")
 
 for (const flag of [undefined, "1"]) {
-  for (const providerID of [Provider.ID.opencode, Provider.ID.make("opencode-go")])
+  for (const [providerID, freeID] of [
+    [Provider.ID.opencode, free],
+    [Provider.ID.make("opencode-go"), free],
+    [Provider.ID.make("kilo"), Model.ID.make("kilo-auto/free")],
+  ] as const)
     it.effect(`${providerID} catalog with OPENCODE_DISABLE_FREE_MODELS=${flag}`, () =>
       withEnv({ OPENCODE_DISABLE_FREE_MODELS: flag }, () =>
         Effect.gen(function* () {
@@ -37,7 +41,7 @@ for (const flag of [undefined, "1"]) {
           const resolver = yield* ModelResolver.Service
           yield* providers.transform((editor) => {
             editor.update(providerID, () => {})
-            editor.models.update(providerID, free, (model) => {
+            editor.models.update(providerID, freeID, (model) => {
               model.time.released = 3000
               model.family = Model.Family.make("gpt-luna")
               model.capabilities = { ...model.capabilities, input: ["text"], output: ["text"] }
@@ -55,19 +59,21 @@ for (const flag of [undefined, "1"]) {
             editor.update(other, () => {})
             editor.models.update(other, local, () => {})
           })
-          yield* models.transform((editor) => editor.default.set(providerID, free))
+          yield* models.transform((editor) => editor.default.set(providerID, freeID))
           const disabled = flag === "1" || flag === "true"
-          expect((yield* models.all()).map((model) => model.id)).toEqual(disabled ? [paid, local] : [free, paid, local])
+          expect((yield* models.all()).map((model) => model.id)).toEqual(
+            disabled ? [paid, local] : [freeID, paid, local],
+          )
           expect(yield* models.available()).toEqual(yield* models.all())
-          expect((yield* models.default())?.id).toBe(disabled ? paid : free)
-          expect((yield* models.get(providerID, free))?.id).toBe(disabled ? undefined : free)
-          expect((yield* models.small(providerID))?.id).toBe(disabled ? undefined : free)
+          expect((yield* models.default())?.id).toBe(disabled ? paid : freeID)
+          expect((yield* models.get(providerID, freeID))?.id).toBe(disabled ? undefined : freeID)
+          expect((yield* models.small(providerID))?.id).toBe(disabled ? undefined : freeID)
           if (!disabled) return
           const session = Session.Info.make({
             id: Session.ID.make("ses_free_model"),
             projectID: Project.ID.global,
             title: "test",
-            model: { id: free, providerID },
+            model: { id: freeID, providerID },
             cost: Money.USD.zero,
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
@@ -76,17 +82,17 @@ for (const flag of [undefined, "1"]) {
           const failure = yield* runner
             .resolve(session, models.available, { kind: "primary", agent: Agent.ID.make("build") })
             .pipe(Effect.flip)
-          expect(failure.message).toBe(`Model unavailable: ${providerID}/big-pickle`)
-          expect(yield* resolver.resolve(Model.Ref.make({ providerID, id: free }))).toBeUndefined()
+          expect(failure.message).toBe(`Model unavailable: ${providerID}/${freeID}`)
+          expect(yield* resolver.resolve(Model.Ref.make({ providerID, id: freeID }))).toBeUndefined()
           // Later transforms cannot restore a free model, even when all paid models are removed.
           yield* models.transform((editor) => {
-            editor.update(providerID, free, (model) => {
+            editor.update(providerID, freeID, (model) => {
               model.enabled = true
             })
             editor.remove(providerID, paid)
           })
           expect((yield* models.default())?.providerID).toBe(other)
-          expect(yield* models.get(providerID, free)).toBeUndefined()
+          expect(yield* models.get(providerID, freeID)).toBeUndefined()
         }).pipe(Effect.provide(layer)),
       ),
     )

@@ -251,7 +251,7 @@ test("subagent wording describes one report when the child goes idle", () => {
   expect(SubagentTool.description).not.toContain("each time the child goes idle")
 })
 
-it.effect("shows recent and OpenCode free-tier models for subagent selection", () =>
+it.effect("shows recent, OpenCode, and Kilo free-tier models for subagent selection", () =>
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
     const dir = yield* tmpdirScoped()
@@ -274,6 +274,44 @@ it.effect("shows recent and OpenCode free-tier models for subagent selection", (
         })
         editor.models.update(Provider.ID.opencode, Model.ID.make("sample-paid"), (model) => {
           model.name = "Sample Paid"
+          model.cost = [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(1),
+              cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+            },
+          ]
+        })
+        const kiloID = Provider.ID.make("kilo")
+        editor.update(kiloID, (provider) => {
+          provider.name = "Kilo"
+          provider.activation = "enabled"
+        })
+        editor.models.update(kiloID, Model.ID.make("kilo-auto/free"), (model) => {
+          model.name = "Kilo Auto Free"
+        })
+        editor.models.update(kiloID, Model.ID.make("reflection/beam-contributor"), (model) => {
+          model.name = "Beam Contributor"
+          model.cost = [
+            {
+              input: Money.USDPerMillionTokens.zero,
+              output: Money.USDPerMillionTokens.zero,
+              cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+            },
+          ]
+        })
+        editor.models.update(kiloID, Model.ID.make("openrouter/auto"), (model) => {
+          model.name = "OpenRouter Auto"
+          model.cost = [
+            {
+              input: Money.USDPerMillionTokens.zero,
+              output: Money.USDPerMillionTokens.zero,
+              cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+            },
+          ]
+        })
+        editor.models.update(kiloID, Model.ID.make("kilo-auto/paid"), (model) => {
+          model.name = "Kilo Auto Paid"
           model.cost = [
             {
               input: Money.USDPerMillionTokens.make(1),
@@ -328,10 +366,17 @@ it.effect("shows recent and OpenCode free-tier models for subagent selection", (
       expect(description).toContain("Recent models for the subagent `model` parameter (providerID/modelID):")
       expect(description).toContain("- test/recent-model: Recent Model")
       expect(description).toContain("- opencode/big-pickle: Big Pickle")
-      expect(description).toContain("OpenCode free-tier models for the subagent `model` parameter (providerID/modelID):")
+      expect(description).toContain(
+        "OpenCode free-tier models for the subagent `model` parameter (providerID/modelID):",
+      )
       expect(description).toContain("- opencode/sample-free: Sample Free")
       expect(description).not.toContain("opencode/sample-paid")
       expect(description).not.toContain("opencode/missing")
+      expect(description).toContain("Kilo free-tier models for the subagent `model` parameter (providerID/modelID):")
+      expect(description).toContain("- kilo/kilo-auto/free: Kilo Auto Free")
+      expect(description).toContain("- kilo/reflection/beam-contributor: Beam Contributor")
+      expect(description).not.toContain("kilo/openrouter/auto")
+      expect(description).not.toContain("kilo/kilo-auto/paid")
     }).pipe(Effect.provide(locations.get(location)))
   }),
 )

@@ -19,6 +19,7 @@ import { GithubCopilotPlugin } from "./provider/github-copilot.js"
 import { GitLabPlugin } from "./provider/gitlab.js"
 import { GoogleAIPlanPlugin } from "./provider/google-ai-plan.js"
 import { GoogleVertexPlugin } from "./provider/google-vertex.js"
+import { KiloFreePlugin } from "./provider/kilo.js"
 import { KongPlugin } from "./provider/kong.js"
 import { LiteLLMPlugin } from "./provider/litellm.js"
 import { LMStudioPlugin } from "./provider/lmstudio.js"
@@ -53,6 +54,7 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
   GoogleAIPlanPlugin,
   GoogleVertexPlugin,
   KiloPlugin,
+  KiloFreePlugin,
   KongPlugin,
   LiteLLMPlugin,
   LLMGatewayPlugin,

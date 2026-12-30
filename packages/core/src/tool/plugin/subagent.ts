@@ -42,7 +42,7 @@ export const Input = Schema.Struct({
   prompt: Schema.String.annotate({ description: "The task for the subagent to perform" }),
   model: Schema.optionalKey(Schema.String).annotate({
     description:
-      'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. Pick from the recent models or OpenCode free-tier models (big-pickle and "*-free") listed below, or search with the models tool (recent=true, or free=true with provider="opencode"). The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID.',
+      'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. Pick from the recent models or free-tier models (OpenCode: big-pickle and "*-free"; Kilo: "*-free" and ":free") listed below, or search with the models tool (recent=true, or free=true with provider="opencode" or provider="kilo"). The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID.',
   }),
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
@@ -258,7 +258,10 @@ export const Plugin = {
           const model = byRef.get(`${item.providerID}/${item.modelID}`)
           return model ? [model] : []
         })
-        const free = catalog.filter((model) => model.providerID === Provider.ID.opencode && Model.isFree(model))
+        const freeProviders = [
+          { id: Provider.ID.opencode, name: "OpenCode" },
+          { id: Provider.ID.make("kilo"), name: "Kilo" },
+        ]
         const sections: string[] = []
         if (available.length > 0)
           sections.push(
@@ -274,12 +277,15 @@ export const Plugin = {
             "Recent models for the subagent `model` parameter (providerID/modelID):",
             ...recent.map((model) => `- ${model.providerID}/${model.id}: ${model.name}`),
           )
-        if (free.length > 0)
+        for (const provider of freeProviders) {
+          const free = catalog.filter((model) => model.providerID === provider.id && Model.isFree(model))
+          if (free.length === 0) continue
           sections.push(
             "",
-            "OpenCode free-tier models for the subagent `model` parameter (providerID/modelID):",
+            `${provider.name} free-tier models for the subagent \`model\` parameter (providerID/modelID):`,
             ...free.map((model) => `- ${model.providerID}/${model.id}: ${model.name}`),
           )
+        }
         if (sections.length === 0) return
         tool.description = [tool.description, "", ...sections].join("\n")
       })

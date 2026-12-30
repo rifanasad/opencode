@@ -74,7 +74,7 @@ export const ModelsInput = Schema.Struct({
   }),
   free: Schema.optionalKey(Schema.Boolean).annotate({
     description:
-      'Only list free models: zero-priced offerings and OpenCode free-tier models such as big-pickle and "*-free".',
+      'Only list free models: zero-priced offerings and OpenCode or Kilo free-tier models such as big-pickle, "*-free" and ":free".',
   }),
   limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))).annotate({
     description: "Maximum number of models to return. Defaults to 20.",
@@ -264,7 +264,7 @@ export const Plugin = {
         draft.add({
           name: "models",
           description:
-            'Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free. Set recent=true for your recent models, or free=true with provider="opencode" for OpenCode free-tier models such as big-pickle and "*-free".',
+            'Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free. Set recent=true for your recent models, or free=true (optionally with provider="opencode" or provider="kilo") for free-tier models such as big-pickle, "*-free" and ":free".',
           input: ModelsInput,
           output: ModelsOutput,
           options: { namespace: "opencode", codemode: { idempotent: true } },

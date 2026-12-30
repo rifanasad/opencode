@@ -304,11 +304,15 @@ const layer = Layer.effect(
             ]
           }),
         )
-        if (disableFree)
+        if (disableFree) {
           for (const providerID of [Provider.ID.opencode, Provider.ID.make("opencode-go")])
             byProvider.get(providerID)?.forEach((model, id, models) => {
               if (!model.cost.some((cost) => cost.input > 0)) models.delete(id)
             })
+          byProvider.get(providerKilo)?.forEach((model, id, models) => {
+            if (isFree(model)) models.delete(id)
+          })
+        }
         // A model's speeds ("gpt-5.5-fast") are offered only while the model is: whatever disabled or removed the
         // model, such as a workspace's settings, did not name its speeds.
         byProvider.forEach((models) =>
@@ -429,24 +433,54 @@ export const node = makeLocationNode({
   deps: [Provider.node, Bus.node, Location.node, Database.node],
 })
 
-// Signed out, only free OpenCode models are enabled. Clients default to the first available model, so keep
-// these free models ahead of each new free launch instead of letting release order pick the default.
+const providerKilo = Provider.ID.make("kilo")
+
+// models.dev lists these Kilo models at $0 even though the gateway treats them as paid routes (or no longer serves
+// them), so keyless requests are rejected instead of using the free tier.
+const KILO_NOT_FREE = new Set([
+  "openrouter/auto",
+  "openrouter/pareto-code",
+  "recursive/flint-v1.1",
+  "scaledown/toolcall",
+  "scaledown/toolcall-fast:free",
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+])
+const KILO_FREE_ID = /(?:^|[/:-])free$/
+
+function zeroPriced(model: Pick<Info, "cost">) {
+  return model.cost.length > 0 && model.cost.every((cost) => cost.input === 0 && cost.output === 0)
+}
+
+function isKiloFree(model: Pick<Info, "id" | "cost">) {
+  if (KILO_NOT_FREE.has(model.id)) return false
+  return KILO_FREE_ID.test(model.id) || zeroPriced(model)
+}
+
+// Signed out, only free OpenCode and Kilo models are enabled. Clients default to the first available model, so keep
+// OpenCode's free models ahead of each new free launch instead of letting release order pick the default.
 const PREFERRED_FREE = ["big-pickle", "deepseek-v4.1-flash-free", "muse-spark-1.3-contributor-free"]
 
 function preferFree(models: Info[]) {
-  const freeOnly = models.every(
-    (model) => model.providerID === Provider.ID.opencode && !model.cost.some((cost) => cost.input > 0),
-  )
+  const freeOnly =
+    models.length > 0 &&
+    models.every((model) =>
+      model.providerID === providerKilo
+        ? isFree(model)
+        : model.providerID === Provider.ID.opencode && !model.cost.some((cost) => cost.input > 0),
+    )
   if (!freeOnly) return models
-  const picks = PREFERRED_FREE.flatMap((id) => models.find((model) => model.id === id) ?? [])
+  const picks = PREFERRED_FREE.flatMap(
+    (id) => models.find((model) => model.providerID === Provider.ID.opencode && model.id === id) ?? [],
+  )
   return [...picks, ...models.filter((model) => !picks.includes(model))]
 }
 
-/** Free to use: zero-priced tiers, and OpenCode's free-tier offerings such as big-pickle and *-free. */
+/** Free to use: zero-priced tiers, OpenCode's free-tier offerings such as big-pickle and *-free, and Kilo's free tier. */
 export function isFree(model: Pick<Info, "providerID" | "id" | "cost">) {
   if (model.providerID === Provider.ID.opencode && (model.id === "big-pickle" || model.id.endsWith("-free")))
     return true
-  return model.cost.length > 0 && model.cost.every((cost) => cost.input === 0 && cost.output === 0)
+  if (model.providerID === providerKilo) return isKiloFree(model)
+  return zeroPriced(model)
 }
 
 export function supportsText(model: Pick<Info, "capabilities">) {
