@@ -27,9 +27,9 @@ export const backgroundResult = (sessionID: SessionSchema.ID) => ({
   status: "running" as const,
   output: [
     `The subagent is working in the background (sessionID: ${sessionID}). You will receive a <background-result kind="subagent"> message when it goes idle.`,
-    "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
-    "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
-    "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+    "Add this team member to your roster (role, assignment, sessionID, status) and continue lead work or recruit other members in parallel.",
+    "DO NOT sleep, poll, proactively check on this member's progress, or duplicate this member's work.",
+    "To send follow-ups, requested revisions, or more work to this member, call subagent again with this sessionID.",
   ].join("\n"),
 })
 
@@ -38,14 +38,20 @@ export const Input = Schema.Struct({
     description:
       "The type of specialized agent to use for this task. If the user asks for a subagent by a name that is not one of the available subagents, they most likely mean a model: pick a suitable agent and pass the name through the model parameter instead.",
   }),
-  description: Schema.String.annotate({ description: "A short 3-5 word label for the task, displayed to the user" }),
-  prompt: Schema.String.annotate({ description: "The task for the subagent to perform" }),
+  description: Schema.String.annotate({
+    description:
+      "A short 3-5 word role label for this team member, displayed to the user (for example 'API researcher — auth flow')",
+  }),
+  prompt: Schema.String.annotate({
+    description: "The task, scope, constraints, and deliverable for this team member",
+  }),
   model: Schema.optionalKey(Schema.String).annotate({
     description:
       'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. Pick from the recent models or free-tier models (OpenCode: big-pickle and "*-free"; Kilo: "*-free" and ":free") listed below, or search with the models tool (recent=true, or free=true with provider="opencode" or provider="kilo"). The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID.',
   }),
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
-    description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
+    description:
+      "Send a follow-up, revision, or new assignment to an existing team member, running or finished. Omit to recruit a new one.",
   }),
 })
 
@@ -57,9 +63,10 @@ export const Output = Schema.Struct({
 export const description = [
   "Spawns an agent in a child session to work on the specified task.",
   'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message when the child goes idle.',
-  "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.",
-  "New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.",
-  "Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.",
+  "TEAM RECRUITMENT: When the user asks you to use subagents, delegate, or form a team, you are the team lead. Plan the work, define distinct roles, and recruit a team of 2-4 members by calling this tool in parallel in the same turn. Give each member a role-named description and a complete brief in prompt. Keep a roster of each member's sessionID, role, assignment, and status. Continue useful lead work while they run; do not duplicate delegated work or end the task after launching the team.",
+  "Each member starts with fresh context, so include all relevant context and instructions when you don't pass a sessionID. Reuse an existing member with sessionID for follow-ups, revisions, or more work.",
+  "Integrate and verify every member's result before your final answer. Use a single member only for a genuinely small one-off task or when the user explicitly asks for one.",
+  "Do not sleep, poll, or proactively check on a member's progress; reports wake you when a member goes idle.",
 ].join("\n")
 
 export const Plugin = {
@@ -262,9 +269,12 @@ export const Plugin = {
           { id: Provider.ID.opencode, name: "OpenCode" },
           { id: Provider.ID.make("kilo"), name: "Kilo" },
         ]
-        const sections: string[] = []
+        const sections: string[] = [
+          "Team recruitment: when the user asks for subagents, delegation, or a team, act as team lead: recruit 2-4 members with distinct roles in parallel, keep a roster, follow up with sessionID, and integrate every report.",
+        ]
         if (available.length > 0)
           sections.push(
+            "",
             "Available subagents:",
             ...available.map(
               (agent) =>

@@ -245,10 +245,16 @@ test("subagent wording describes one report when the child goes idle", () => {
     'The subagent is working in the background (sessionID: ses_wording_child). You will receive a <background-result kind="subagent"> message when it goes idle.',
   )
   expect(result.output).not.toContain("later round of work")
+  expect(result.output).toContain("team member")
+  expect(result.output).toContain("recruit other members in parallel")
   expect(SubagentTool.description).toContain(
     'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message when the child goes idle.',
   )
   expect(SubagentTool.description).not.toContain("each time the child goes idle")
+  expect(SubagentTool.description).toContain("TEAM RECRUITMENT")
+  expect(SubagentTool.description).toContain("you are the team lead")
+  expect(SubagentTool.description).toContain("recruit a team of 2-4 members by calling this tool in parallel")
+  expect(SubagentTool.description).toContain("Integrate and verify every member's result")
 })
 
 it.effect("shows recent, OpenCode, and Kilo free-tier models for subagent selection", () =>
@@ -361,6 +367,8 @@ it.effect("shows recent, OpenCode, and Kilo free-tier models for subagent select
         options: {},
       })
       const description = event.tools[SubagentTool.name].description
+      expect(description).toContain("Team recruitment: when the user asks for subagents, delegation, or a team")
+      expect(description).toContain("recruit 2-4 members with distinct roles in parallel")
       expect(description).toContain("Available subagents:")
       expect(description).toContain("- helper: Helper subagent")
       expect(description).toContain("Recent models for the subagent `model` parameter (providerID/modelID):")
