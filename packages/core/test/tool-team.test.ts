@@ -192,12 +192,12 @@ describe("TeamTool", () => {
       expect(text).toContain(`Team lead: ${lead.id}`)
       expect(text).toContain("Lead plan")
       expect(text).toContain(
-        `- Researcher (explore) — status: working; sessionID: ${first.id}; last update (working): Investigated auth flow next: write tests`,
+        `- Researcher (explore, unknown) — status: working; sessionID: ${first.id}; last update (working): Investigated auth flow next: write tests`,
       )
       expect(text).toContain(
-        `- Builder (unknown) — status: done; sessionID: ${second.id}; last update (done): Done building`,
+        `- Builder (unknown, unknown) — status: done; sessionID: ${second.id}; last update (done): Done building`,
       )
-      expect(text).toContain(`- Tester (unknown) — status: blocked; sessionID: ${third.id}; last update (blocked):`)
+      expect(text).toContain(`- Tester (unknown, unknown) — status: blocked; sessionID: ${third.id}; last update (blocked):`)
       expect(text).toContain("Blocked on credentials detail detail")
       expect(text).toContain("…")
       expect(text).not.toContain("extra")

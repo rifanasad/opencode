@@ -270,15 +270,21 @@ export const Plugin = {
                 if (record?.status === "working") return "working"
                 return child.outcome ?? "idle"
               }
+              const formatModel = (model: SessionSchema.Info["model"]) => {
+                if (!model) return "unknown"
+                const variant = model.variant ? `#${model.variant}` : ""
+                return `${model.providerID}/${model.id}${variant}`
+              }
               const lines = members.map((child) => {
                 const record = records.get(child.id)
                 const role = record?.role || roleOf(child)
                 const agent = child.agent ?? record?.agent ?? "unknown"
+                const model = formatModel(child.model)
                 const status = statusOf(child, record)
                 const update = record
                   ? `; last update (${record.status}): ${SubagentCompletion.truncate(SubagentCompletion.clean(record.message), MAX_SNIPPET)}`
                   : ""
-                return `- ${role} (${agent}) — status: ${status}; sessionID: ${child.id}${update}`
+                return `- ${role} (${agent}, ${model}) — status: ${status}; sessionID: ${child.id}${update}`
               })
               const planText = plan?.plan ?? "No shared plan recorded."
               const output = [
