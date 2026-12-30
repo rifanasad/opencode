@@ -40,7 +40,7 @@ jobs:
         working-directory: packages/core
 
       - name: Core Kilo free-tier and websearch tests
-        run: bun run test test/plugin/provider-kilo.test.ts test/model-free.test.ts test/plugin/websearch.test.ts test/websearch.test.ts test/tool-websearch.test.ts test/config/websearch.test.ts
+        run: bun run test test/kilo-proxy.test.ts test/plugin/provider-kilo.test.ts test/model-free.test.ts test/plugin/websearch.test.ts test/websearch.test.ts test/tool-websearch.test.ts test/config/websearch.test.ts
         working-directory: packages/core
 
       - name: Core request option and retry tests
