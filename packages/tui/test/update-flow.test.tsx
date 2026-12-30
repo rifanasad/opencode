@@ -110,6 +110,7 @@ test("manual install dialog can be dismissed while the install continues in the 
   })
 
   await app.ready
+  await app.waitForFrame((frame) => frame.includes("Ask anything"))
   app.mockInput.pressKey("F6")
   await app.waitForFrame(
     (frame) => frame.includes("Update available") && frame.includes("Update") && frame.includes("Skip"),
