@@ -101,6 +101,7 @@ export const Definitions = {
   "terminal.close": keybind("<leader>up", "Close terminal pane"),
   "session.toggle.scrollbar": keybind("none", "Toggle session scrollbar"),
   "opencode.status": keybind("<leader>s", "View status"),
+  "opencode.update": keybind("none", "Update OpenCode"),
   "opencode.debug": keybind("none", "View debug info"),
 
   "session.export": keybind("<leader>x", "Export session to editor"),
