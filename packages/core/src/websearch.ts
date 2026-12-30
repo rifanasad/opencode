@@ -142,19 +142,75 @@ const layer = Layer.effect(
       return Option.getOrUndefined(decoded)
     })
 
-    const randomProvider = (now: number, affinity: { provider?: ID }, attempted?: Set<ID>) => {
+    const pruneCooldowns = (now: number) => {
       const providers = state.get().providers
       cooldowns.forEach((cooldown, id) => {
         if (cooldown.until <= now || !providers.has(id)) cooldowns.delete(id)
       })
+    }
+
+    const activeCooldown = (id: ID, now: number) => {
+      const cooldown = cooldowns.get(id)
+      if (!cooldown) return undefined
+      if (cooldown.until > now) return cooldown
+      cooldowns.delete(id)
+      return undefined
+    }
+
+    const earliestCooling = (attempted: ReadonlySet<ID>) => {
+      const cooling = Array.from(state.get().providers.values()).filter(
+        (provider) => !attempted.has(provider.id) && cooldowns.has(provider.id),
+      )
+      return cooling.reduce<ProviderImplementation | undefined>(
+        (earliest, provider) =>
+          !earliest || (cooldowns.get(provider.id)?.until ?? Infinity) < (cooldowns.get(earliest.id)?.until ?? Infinity)
+            ? provider
+            : earliest,
+        undefined,
+      )
+    }
+
+    const randomProvider = (
+      now: number,
+      affinity: { provider?: ID },
+      attempted: ReadonlySet<ID>,
+      forcedUsed: boolean,
+    ) => {
+      const providers = state.get().providers
+      pruneCooldowns(now)
       const current = affinity.provider === undefined ? undefined : providers.get(affinity.provider)
-      if (current && !cooldowns.has(current.id) && !attempted?.has(current.id)) return current
+      if (current && !cooldowns.has(current.id) && !attempted.has(current.id))
+        return { provider: current, forced: false }
       const available = Array.from(providers.values()).filter(
-        (provider) => !cooldowns.has(provider.id) && !attempted?.has(provider.id),
+        (provider) => !cooldowns.has(provider.id) && !attempted.has(provider.id),
       )
       const provider = available[Math.floor(Math.random() * available.length)]
-      if (provider) affinity.provider = provider.id
-      return provider
+      if (provider) {
+        affinity.provider = provider.id
+        return { provider, forced: false }
+      }
+      if (forcedUsed) return undefined
+      const forced = earliestCooling(attempted)
+      if (!forced) return undefined
+      affinity.provider = forced.id
+      return { provider: forced, forced: true }
+    }
+
+    const selectedProvider = (now: number, providerID: ID, attempted: ReadonlySet<ID>, forcedUsed: boolean) => {
+      const providers = state.get().providers
+      pruneCooldowns(now)
+      const selected = providers.get(providerID)
+      if (selected && !cooldowns.has(selected.id) && !attempted.has(selected.id))
+        return { provider: selected, forced: false }
+      const available = Array.from(providers.values()).filter(
+        (provider) => !cooldowns.has(provider.id) && !attempted.has(provider.id),
+      )
+      const provider = available[Math.floor(Math.random() * available.length)]
+      if (provider) return { provider, forced: false }
+      if (forcedUsed) return undefined
+      const forced = earliestCooling(attempted)
+      if (!forced) return undefined
+      return { provider: forced, forced: true }
     }
 
     const defaultProvider = Effect.fn("WebSearch.default")(function* (choice: Selection | undefined) {
@@ -189,36 +245,81 @@ const layer = Layer.effect(
       }),
       query: Effect.fn("WebSearch.query")(function* (input, options) {
         const choice = input.providerID ? undefined : yield* selection()
-        let provider = input.providerID
+        const initial = input.providerID
           ? yield* requireProvider(state.get().providers, input.providerID)
           : yield* defaultProvider(choice)
-        if (!provider) return yield* new ProviderRequiredError()
+        if (!initial) return yield* new ProviderRequiredError()
+        if (input.providerID) {
+          if (options?.onProvider) yield* options.onProvider({ id: initial.id, name: initial.name })
+          const result = yield* initial
+            .execute({ query: input.query })
+            .pipe(Effect.flatMap(decodeResults), Effect.result)
+          if (result._tag === "Success") return new Response({ providerID: initial.id, results: result.success })
+          return yield* new RequestError({ providerID: initial.id, cause: result.failure })
+        }
+        const singleID = choice !== undefined && choice !== false && choice !== "random" ? choice : undefined
         // Keep the cell for this query so deletion/movement cannot reinsert an in-flight session's entry.
         const affinity = preferred.get(options?.sessionID) ?? { provider: undefined }
-        if (choice === "random") {
-          preferred.set(options?.sessionID, affinity)
-          provider = randomProvider(yield* Clock.currentTimeMillis, affinity) ?? provider
-        }
+        if (choice === "random") preferred.set(options?.sessionID, affinity)
         const attempted = new Set<ID>()
+        let forcedUsed = false
+        const pick = (now: number) =>
+          choice === "random"
+            ? randomProvider(now, affinity, attempted, forcedUsed)
+            : selectedProvider(now, singleID ?? initial.id, attempted, forcedUsed)
+        const failure = (error: RequestError | undefined) =>
+          error ? Effect.fail(error) : Effect.die("Web search failed without a recorded error")
+        const initialPick = pick(yield* Clock.currentTimeMillis)
+        let provider = initialPick?.provider ?? initial
+        let forced = initialPick?.forced ?? false
+        forcedUsed = forced
+        let firstError: RequestError | undefined
+        let lastError: RequestError | undefined
         while (true) {
           if (options?.onProvider) yield* options.onProvider({ id: provider.id, name: provider.name })
-          let cooldown = choice === "random" ? cooldowns.get(provider.id) : undefined
-          if (!cooldown || cooldown.until <= (yield* Clock.currentTimeMillis)) {
-            attempted.add(provider.id)
-            const result = yield* provider
-              .execute({ query: input.query })
-              .pipe(Effect.flatMap(decodeResults), Effect.result)
-            if (result._tag === "Success") return new Response({ providerID: provider.id, results: result.success })
-            const cause = result.failure
-            const error = new RequestError({ providerID: provider.id, cause })
-            const now = yield* Clock.currentTimeMillis
-            const until = choice === "random" ? failoverUntil(cause, now) : undefined
-            if (until === undefined) return yield* error
-            cooldown = { until, error }
-            cooldowns.set(provider.id, cooldown)
+          const now = yield* Clock.currentTimeMillis
+          if (!forced) {
+            const cooldown = activeCooldown(provider.id, now)
+            if (cooldown) {
+              const next = pick(now)
+              if (!next)
+                return yield* failure(
+                  choice === "random" ? (lastError ?? cooldown.error) : (firstError ?? lastError ?? cooldown.error),
+                )
+              if (next.provider.id === provider.id) {
+                forced = next.forced
+                if (forced) forcedUsed = true
+              } else {
+                provider = next.provider
+                forced = next.forced
+                if (forced) forcedUsed = true
+                continue
+              }
+            }
           }
-          provider = randomProvider(yield* Clock.currentTimeMillis, affinity, attempted)
-          if (!provider) return yield* cooldown.error
+          attempted.add(provider.id)
+          const result = yield* provider
+            .execute({ query: input.query })
+            .pipe(Effect.flatMap(decodeResults), Effect.result)
+          if (result._tag === "Success") {
+            cooldowns.delete(provider.id)
+            return new Response({ providerID: provider.id, results: result.success })
+          }
+          const cause = result.failure
+          const error = new RequestError({ providerID: provider.id, cause })
+          firstError ??= error
+          lastError = error
+          const after = yield* Clock.currentTimeMillis
+          const until = failoverUntil(cause, after)
+          if (until === undefined) return yield* error
+          cooldowns.set(provider.id, { until, error })
+          const exhausted = () => failure(choice === "random" ? lastError : (firstError ?? lastError ?? error))
+          if (forced) return yield* exhausted()
+          const next = pick(after)
+          if (!next) return yield* exhausted()
+          provider = next.provider
+          forced = next.forced
+          if (forced) forcedUsed = true
         }
       }),
     })
@@ -226,15 +327,23 @@ const layer = Layer.effect(
 )
 
 const QUOTA_COOLDOWN = 15 * 60_000
+const TRANSIENT_COOLDOWN = 60_000
 
-// Rate limits, used-up quotas and provider-reported errors all move a random search to another provider. The session
-// then keeps the new provider; auth failures (401/403) stay visible instead.
+// Rate limits, used-up quotas, transient transport/server failures and provider-reported errors all move an
+// automatic search to another provider. Auth failures (401/403) and permanent request errors stay visible instead.
 function failoverUntil(cause: unknown, now: number) {
   if (Schema.is(WebSearchMcp.ToolError)(cause)) return now + QUOTA_COOLDOWN
-  if (!HttpClientError.isHttpClientError(cause)) return
-  const status = cause.response?.status
-  if (status === 429) return now + cooldownMillis(cause.response?.headers["retry-after"], now)
-  if (status === 402 || status === 432) return now + QUOTA_COOLDOWN
+  if (HttpClientError.isHttpClientError(cause)) {
+    const response = cause.response
+    const status = response?.status
+    if (status === undefined) return now + TRANSIENT_COOLDOWN
+    if (status === 429 || status === 408) return now + cooldownMillis(response?.headers["retry-after"], now)
+    if (status === 402 || status === 432) return now + QUOTA_COOLDOWN
+    if (status >= 500) return now + cooldownMillis(response?.headers["retry-after"], now)
+    if (status >= 400) return
+    return now + TRANSIENT_COOLDOWN
+  }
+  return now + TRANSIENT_COOLDOWN
 }
 
 function cooldownMillis(value: string | undefined, now: number) {

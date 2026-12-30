@@ -31,6 +31,13 @@ export function httpError(status = 429, retryAfter?: string, url = "https://sear
   })
 }
 
+export function networkError(description = "connection refused", url = "https://search.example.com") {
+  const request = HttpClientRequest.post(url)
+  return new HttpClientError.HttpClientError({
+    reason: new HttpClientError.TransportError({ request, description }),
+  })
+}
+
 // No providers are installed: tests register local executors through transform.
 // The normal Bus and KV implementations use the default in-memory database.
 export const layer = Layer.effectContext(

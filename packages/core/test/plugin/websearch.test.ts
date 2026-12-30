@@ -110,6 +110,43 @@ describe("built-in web search providers", () => {
     }),
   )
 
+  it.effect("lists every built-in keyless provider without API keys", () =>
+    withEnv(
+      {
+        EXA_API_KEY: undefined,
+        FIRECRAWL_API_KEY: undefined,
+        PARALLEL_API_KEY: undefined,
+        TAVILY_API_KEY: undefined,
+        TINYFISH_API_KEY: undefined,
+        PERPLEXITY_API_KEY: undefined,
+      },
+      () =>
+        Effect.gen(function* () {
+          const integrations = yield* Integration.Service
+          const websearch = yield* WebSearch.Service
+          for (const plugin of [
+            WebSearchExa.Plugin,
+            WebSearchFirecrawl.Plugin,
+            WebSearchParallel.Plugin,
+            WebSearchPerplexity.Plugin,
+            WebSearchTavily.Plugin,
+            WebSearchTinyFish.Plugin,
+          ])
+            yield* plugin.effect(
+              host({ integration: integrationHost(integrations), websearch: webSearchHost(websearch) }),
+            )
+
+          expect(yield* websearch.providers()).toEqual([
+            { id: WebSearch.ID.make("exa"), name: "Exa" },
+            { id: WebSearch.ID.make("firecrawl"), name: "Firecrawl" },
+            { id: WebSearch.ID.make("parallel"), name: "Parallel" },
+            { id: WebSearch.ID.make("tavily"), name: "Tavily" },
+            { id: WebSearch.ID.make("tinyfish"), name: "TinyFish" },
+          ])
+        }),
+    ),
+  )
+
   it.effect("registers Firecrawl with the standard key method", () =>
     Effect.gen(function* () {
       const integrations = yield* Integration.Service

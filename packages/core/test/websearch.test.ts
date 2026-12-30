@@ -4,6 +4,7 @@ import { TestClock } from "effect/testing"
 import { KV } from "@opencode/core/kv"
 import { Bus } from "@opencode/core/bus"
 import { WebSearch } from "@opencode/core/websearch"
+import { WebSearchMcp } from "@opencode/core/plugin/websearch/mcp"
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Project } from "@opencode/schema/project"
@@ -230,7 +231,7 @@ describe("WebSearch", () => {
     }),
   )
 
-  it.effect("fails promptly when all providers are cooling down without asking for a provider", () =>
+  it.effect("probes the earliest cooling provider after every provider is cooling down and recovers", () =>
     Effect.gen(function* () {
       const providers = [yield* register("exa"), yield* register("parallel"), yield* register("tavily")]
       const websearch = yield* WebSearch.Service
@@ -244,7 +245,13 @@ describe("WebSearch", () => {
       expect(yield* websearch.query({ query: "still limited" }).pipe(Effect.flip)).toBeInstanceOf(
         WebSearch.RequestError,
       )
-      expect(providers.map((provider) => provider.calls.length)).toEqual([1, 1, 1])
+      // Only one cooling provider is force-probed per query; the others stay resting.
+      expect(providers.map((provider) => provider.calls.length)).toEqual([2, 1, 1])
+      providers.forEach((provider) => {
+        provider.failure.cause = undefined
+      })
+      expect((yield* websearch.query({ query: "recovered" })).providerID).toBe(providers[0]?.providerID)
+      expect(providers.map((provider) => provider.calls.length)).toEqual([3, 1, 1])
     }),
   )
 
@@ -260,6 +267,25 @@ describe("WebSearch", () => {
       expect(providers.map((provider) => provider.calls.length)).toEqual([1, 1])
     }),
   )
+
+  it.effect("rotates across every available keyless provider before giving up", () =>
+    Effect.gen(function* () {
+      const providers = [
+        yield* register("exa"),
+        yield* register("firecrawl"),
+        yield* register("parallel"),
+        yield* register("tavily"),
+        yield* register("tinyfish"),
+      ]
+      const websearch = yield* WebSearch.Service
+      yield* websearch.select("random")
+      providers.forEach((provider) => {
+        provider.failure.cause = new WebSearchMcp.ToolError({ message: "free quota exhausted" })
+      })
+      expect(yield* websearch.query({ query: "limited" }).pipe(Effect.flip)).toBeInstanceOf(WebSearch.RequestError)
+      expect(providers.map((provider) => provider.calls.length)).toEqual([1, 1, 1, 1, 1])
+    }),
+  )
   ;[
     { header: "120", millis: 120_000 },
     { header: "Thu, 01 Jan 1970 00:02:00 GMT", millis: 120_000 },
@@ -268,25 +294,28 @@ describe("WebSearch", () => {
     { header: "", millis: 60_000 },
     { header: "-1", millis: 60_000 },
   ].forEach(({ header, millis }) => {
-    it.effect(`respects Retry-After ${JSON.stringify(header)} and recovers after cooldown`, () =>
+    it.effect(`uses Retry-After ${JSON.stringify(header)} to order cooldown expiry`, () =>
       Effect.gen(function* () {
-        const provider = yield* register("exa")
+        const exa = yield* register("exa")
+        const parallel = yield* register("parallel")
         const websearch = yield* WebSearch.Service
         yield* websearch.select("random")
-        provider.failure.cause = TestWebSearch.httpError(429, header)
+        exa.failure.cause = TestWebSearch.httpError(429, header)
+        parallel.failure.cause = TestWebSearch.httpError(429, "90")
         expect(yield* websearch.query({ query: "limited" }).pipe(Effect.flip)).toBeInstanceOf(WebSearch.RequestError)
-        provider.failure.cause = undefined
-        yield* TestClock.adjust(millis - 1)
-        expect(yield* websearch.query({ query: "early" }).pipe(Effect.flip)).toBeInstanceOf(WebSearch.RequestError)
-        expect(provider.calls).toHaveLength(1)
-        yield* TestClock.adjust(1)
-        expect((yield* websearch.query({ query: "recovered" })).providerID).toBe(provider.providerID)
-        expect(provider.calls).toHaveLength(2)
+        expect([exa.calls, parallel.calls].map((calls) => calls.length)).toEqual([1, 1])
+        exa.failure.cause = undefined
+        parallel.failure.cause = undefined
+        const expected = millis < 90_000 ? exa : parallel
+        const other = expected === exa ? parallel : exa
+        expect((yield* websearch.query({ query: "probe" })).providerID).toBe(expected.providerID)
+        expect(expected.calls).toHaveLength(2)
+        expect(other.calls).toHaveLength(1)
       }),
     )
   })
 
-  it.effect("does not rotate or cool down providers for other failures", () =>
+  it.effect("does not rotate or cool down providers for auth and permanent request failures", () =>
     Effect.gen(function* () {
       const exa = yield* register("exa")
       const parallel = yield* register("parallel")
@@ -295,7 +324,7 @@ describe("WebSearch", () => {
       const first = yield* websearch.query({ query: "first" })
       const provider = first.providerID === exa.providerID ? exa : parallel
       yield* Effect.forEach(
-        [TestWebSearch.httpError(401), TestWebSearch.httpError(500), new Error("timeout")],
+        [TestWebSearch.httpError(401), TestWebSearch.httpError(403), TestWebSearch.httpError(400)],
         (cause) =>
           Effect.gen(function* () {
             provider.failure.cause = cause
@@ -311,15 +340,42 @@ describe("WebSearch", () => {
       expect((first.providerID === exa.providerID ? parallel : exa).calls).toEqual([])
     }),
   )
+  ;[
+    { name: "HTTP 5xx", cause: () => TestWebSearch.httpError(503) },
+    { name: "timeout", cause: () => new Error("request timed out") },
+    { name: "network error", cause: () => TestWebSearch.networkError() },
+    { name: "HTTP 429", cause: () => TestWebSearch.httpError(429) },
+    { name: "HTTP 402", cause: () => TestWebSearch.httpError(402) },
+    { name: "HTTP 432", cause: () => TestWebSearch.httpError(432) },
+    { name: "MCP tool error", cause: () => new WebSearchMcp.ToolError({ message: "quota exceeded" }) },
+  ].forEach(({ name, cause }) => {
+    it.effect(`fails over on ${name} to another provider`, () =>
+      Effect.gen(function* () {
+        const exa = yield* register("exa")
+        const parallel = yield* register("parallel")
+        const websearch = yield* WebSearch.Service
+        yield* websearch.select("random")
+        const first = yield* websearch.query({ query: "first" })
+        const limited = first.providerID === exa.providerID ? exa : parallel
+        const replacement = first.providerID === exa.providerID ? parallel : exa
+        limited.failure.cause = cause()
+        expect((yield* websearch.query({ query: "retry" })).providerID).toBe(replacement.providerID)
+        expect(limited.calls).toHaveLength(2)
+        expect(replacement.calls).toHaveLength(1)
+      }),
+    )
+  })
 
-  it.effect("does not fail over fixed or explicitly requested providers", () =>
+  it.effect("fails over a saved single provider selection while keeping explicit providers strict", () =>
     Effect.gen(function* () {
       const exa = yield* register("exa")
       const parallel = yield* register("parallel")
       const websearch = yield* WebSearch.Service
       exa.failure.cause = TestWebSearch.httpError()
       yield* websearch.select(exa.providerID)
-      expect(yield* websearch.query({ query: "fixed" }).pipe(Effect.flip)).toMatchObject({ providerID: exa.providerID })
+      expect((yield* websearch.query({ query: "fixed" })).providerID).toBe(parallel.providerID)
+      expect(exa.calls).toHaveLength(1)
+      expect(parallel.calls).toHaveLength(1)
       yield* websearch.select("random")
       expect(yield* websearch.query({ query: "explicit", providerID: exa.providerID }).pipe(Effect.flip)).toMatchObject(
         {
@@ -327,7 +383,26 @@ describe("WebSearch", () => {
         },
       )
       expect(exa.calls).toHaveLength(2)
-      expect(parallel.calls).toEqual([])
+      expect(parallel.calls).toHaveLength(1)
+    }),
+  )
+
+  it.effect("returns to a saved provider after its cooldown expires", () =>
+    Effect.gen(function* () {
+      const exa = yield* register("exa")
+      const parallel = yield* register("parallel")
+      const websearch = yield* WebSearch.Service
+      yield* websearch.select(exa.providerID)
+      exa.failure.cause = TestWebSearch.httpError(429, "60")
+      expect((yield* websearch.query({ query: "limited" })).providerID).toBe(parallel.providerID)
+      expect((yield* websearch.query({ query: "still cooling" })).providerID).toBe(parallel.providerID)
+      // The selected provider is skipped while it cools down instead of being called on every query.
+      expect(exa.calls).toHaveLength(1)
+      expect(parallel.calls).toHaveLength(2)
+      exa.failure.cause = undefined
+      yield* TestClock.adjust("60 seconds")
+      expect((yield* websearch.query({ query: "recovered" })).providerID).toBe(exa.providerID)
+      expect(exa.calls).toHaveLength(2)
     }),
   )
 
@@ -492,23 +567,24 @@ describe("WebSearch", () => {
     }),
   )
 
-  it.effect("keeps fixed and explicit providers pinned with session context", () =>
+  it.effect("fails over a saved provider with session context while keeping explicit providers pinned", () =>
     Effect.gen(function* () {
       const exa = yield* register("exa")
       const parallel = yield* register("parallel")
       const websearch = yield* WebSearch.Service
       exa.failure.cause = TestWebSearch.httpError()
       yield* websearch.select(exa.providerID)
-      expect(yield* websearch.query({ query: "fixed" }, { sessionID: firstSession }).pipe(Effect.flip)).toMatchObject({
-        providerID: exa.providerID,
-      })
+      expect((yield* websearch.query({ query: "fixed" }, { sessionID: firstSession })).providerID).toBe(
+        parallel.providerID,
+      )
       yield* websearch.select("random")
       expect(
         yield* websearch
           .query({ query: "explicit", providerID: exa.providerID }, { sessionID: firstSession })
           .pipe(Effect.flip),
       ).toMatchObject({ providerID: exa.providerID })
-      expect(parallel.calls).toEqual([])
+      expect(exa.calls).toHaveLength(2)
+      expect(parallel.calls).toHaveLength(1)
     }),
   )
   ;["delete", "move"].forEach((operation) => {
