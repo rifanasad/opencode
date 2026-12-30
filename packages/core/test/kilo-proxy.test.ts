@@ -1,0 +1,280 @@
+import { describe, expect, test } from "bun:test"
+import { createKiloProxyFetch } from "@opencode/core/kilo-proxy"
+import { normalizeProxy, parseProxyJson, parseProxyText } from "@opencode/core/kilo-proxy-sources"
+
+const direct = "https://api.kilo.ai/api/gateway/chat/completions"
+const proxy1 = "198.51.100.1:8080"
+const proxy2 = "198.51.100.2:8080"
+const proxyURL = (proxy: string) => `http://${proxy}`
+
+interface Call {
+  readonly url: string
+  readonly proxy: string | undefined
+  readonly body: unknown
+}
+
+function mockFetch(handler: (call: Call) => Response | Promise<Response>) {
+  const calls: Call[] = []
+  const impl: typeof fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+      const call = { url, proxy: typeof init?.proxy === "string" ? init.proxy : undefined, body: init?.body }
+      calls.push(call)
+      return handler(call)
+    },
+    { preconnect: () => {} },
+  )
+  return { calls, fetch: impl }
+}
+
+const status = (code: number, body = "") => new Response(body, { status: code })
+
+describe("Kilo proxy fetch", () => {
+  test("passes direct responses through without loading proxies", async () => {
+    const mock = mockFetch(() => status(200, "ok"))
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => {
+        throw new Error("proxies must not load for a successful direct request")
+      },
+      validate: async () => {
+        throw new Error("proxies must not validate for a successful direct request")
+      },
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "payload" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("ok")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined])
+    expect(mock.calls[0]?.body).toBe("payload")
+  })
+
+  test("uses a validated proxy after a direct 429", async () => {
+    const validated: string[] = []
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "limit") : status(200, "via proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async (proxy) => {
+        validated.push(proxy)
+        return true
+      },
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "payload" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("via proxy")
+    expect(validated).toEqual([proxyURL(proxy1)])
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+    expect(mock.calls.map((call) => call.body)).toEqual(["payload", "payload"])
+  })
+
+  test("switches to a different proxy when the first proxy is also rate limited", async () => {
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(429, "direct limit")
+      if (call.proxy === proxyURL(proxy1)) return status(429, "proxy limit")
+      return status(200, "second proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("second proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([
+      undefined,
+      proxyURL(proxy1),
+      proxyURL(proxy2),
+    ])
+  })
+
+  test("keeps using the working proxy for later requests and rotates after it is limited", async () => {
+    let limited = false
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(429, "direct limit")
+      if (call.proxy === proxyURL(proxy1)) return limited ? status(429, "proxy limit") : status(200, "first")
+      return status(200, "second")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async () => true,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await first.text()).toBe("first")
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await second.text()).toBe("first")
+    limited = true
+    const third = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await third.text()).toBe("second")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([
+      undefined,
+      proxyURL(proxy1),
+      proxyURL(proxy1),
+      proxyURL(proxy1),
+      proxyURL(proxy2),
+    ])
+  })
+
+  test("returns the direct 429 when the proxy pool is exhausted", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "direct limit") : status(429, "proxy limit"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(429)
+    expect(await response.text()).toBe("direct limit")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("tries the next proxy when a proxy connection fails", async () => {
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(429, "direct limit")
+      if (call.proxy === proxyURL(proxy1)) throw new Error("proxy connection refused")
+      return status(200, "second proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("second proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([
+      undefined,
+      proxyURL(proxy1),
+      proxyURL(proxy2),
+    ])
+  })
+
+  test("rejects proxies that fail validation and keeps looking", async () => {
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(429, "direct limit")
+      return status(200, "healthy proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async (proxy) => proxy === proxyURL(proxy2),
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy2)])
+  })
+
+  test("buffers a streamed request body and replays it through the proxy", async () => {
+    const bodies: string[] = []
+    const mock: typeof fetch = Object.assign(
+      async (_input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) => {
+        bodies.push(init?.body instanceof ArrayBuffer ? await new Response(init.body).text() : String(init?.body))
+        return init?.proxy === undefined ? status(429, "direct limit") : status(200, "via proxy")
+      },
+      { preconnect: () => {} },
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("streamed-"))
+        controller.enqueue(new TextEncoder().encode("payload"))
+        controller.close()
+      },
+    })
+    const response = await proxyFetch(direct, { method: "POST", body, duplex: "half" } as BunFetchRequestInit)
+
+    expect(response.status).toBe(200)
+    expect(bodies).toEqual(["streamed-payload", "streamed-payload"])
+  })
+
+  test("does not abort a proxy response stream after its headers arrive", async () => {
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(429, "direct limit")
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode("first"))
+          await Bun.sleep(80)
+          controller.enqueue(new TextEncoder().encode("second"))
+          controller.close()
+        },
+      })
+      return new Response(stream, { status: 200 })
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+      proxyHeaderTimeoutMs: 25,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("firstsecond")
+  })
+})
+
+describe("Kilo proxy list parsing", () => {
+  test("normalizes HTTP proxy entries and rejects other protocols", () => {
+    expect(normalizeProxy("198.51.100.1:8080")).toBe("http://198.51.100.1:8080")
+    expect(normalizeProxy("https://198.51.100.1:8443")).toBe("https://198.51.100.1:8443")
+    expect(normalizeProxy("socks5://198.51.100.1:1080")).toBeUndefined()
+    expect(normalizeProxy("user:pass@198.51.100.1:8080")).toBeUndefined()
+    expect(normalizeProxy("999.1.1.1:8080")).toBeUndefined()
+    expect(normalizeProxy("198.51.100.1")).toBeUndefined()
+
+    expect(parseProxyText("198.51.100.1:8080\n# comment\nhttp://198.51.100.2:3128\nsocks5://198.51.100.3:1080\n")).toEqual([
+      "http://198.51.100.1:8080",
+      "http://198.51.100.2:3128",
+    ])
+  })
+
+  test("parses and ranks JSON proxy sources", () => {
+    expect(
+      parseProxyJson(
+        JSON.stringify([
+          { protocol: "http", host: "198.51.100.1", port: 8080, timeout: 0.9 },
+          { protocol: "socks5", host: "198.51.100.2", port: 1080, timeout: 0.1 },
+          { protocol: "http", host: "198.51.100.3", port: 3128, timeout: 0.2 },
+        ]),
+        "monosans",
+      ),
+    ).toEqual(["http://198.51.100.3:3128", "http://198.51.100.1:8080"])
+
+    expect(
+      parseProxyJson(
+        JSON.stringify([
+          { protocol: "http", ip: "198.51.100.1", port: 8080, score: 1 },
+          { protocol: "http", ip: "198.51.100.2", port: 3128, score: 5 },
+          { protocol: "socks4", ip: "198.51.100.3", port: 1080, score: 10 },
+        ]),
+        "proxifly",
+      ),
+    ).toEqual(["http://198.51.100.2:3128", "http://198.51.100.1:8080"])
+
+    expect(parseProxyJson("{", "monosans")).toEqual([])
+  })
+})

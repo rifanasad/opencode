@@ -25,7 +25,10 @@ import { isRecord } from "@opencode/util/record"
 import { Provider } from "./provider.js"
 import { acceptsLiteLLMToken, isLiteLLMProvider } from "./oauth/litellm.js"
 import { foreignConnectionKeys, inheritedSettings, transcriptionEntrypoints } from "./model/inherit.js"
+import { kiloProxyFetch } from "./kilo-proxy.js"
 import { ProviderPackages } from "./provider-packages.js"
+
+const KILO_PROVIDER_ID = Provider.ID.make("kilo")
 
 export class VariantUnavailableError extends Schema.TaggedError<VariantUnavailableError>()(
   "SessionRunnerModel.VariantUnavailableError",
@@ -656,6 +659,7 @@ export const layer = Layer.effect(
     })
     const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
       const { provider, credential, credentialID, runtimeInfo } = yield* prepare(selected, variant)
+      const keyless = isKeyless(provider, credential, runtimeInfo)
       // AI SDK packages read their own environment, so they keep their settings.
       const model = yield* fromCatalogModel(
         Provider.isAISDK(runtimeInfo.package) ? runtimeInfo : withKeylessAuth(provider, credential, runtimeInfo),
@@ -678,7 +682,11 @@ export const layer = Layer.effect(
         // The WebSocket transport can't present a client certificate, so `tls` keeps the model on HTTP.
         transport: Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
-        fetch: Provider.isAISDK(runtimeInfo.package) ? AISDK.requestFetch(runtimeInfo.settings ?? {}) : undefined,
+        fetch: Provider.isAISDK(runtimeInfo.package)
+          ? AISDK.requestFetch(runtimeInfo.settings ?? {})
+          : keyless && selected.providerID === KILO_PROVIDER_ID
+            ? kiloProxyFetch()
+            : undefined,
       }
     })
     const loadMedia = Effect.fnUntraced(function* <K extends MediaModel["kind"]>(ref: Ref, kind: K) {
@@ -738,17 +746,27 @@ function hasConfiguredAuth(model: RuntimeInfo) {
 }
 
 // An enabled provider without a key is a keyless host: the package gets `apiKey: false` and builds no auth.
+function isKeyless(
+  provider: Provider.Info | undefined,
+  credential: Credential.Value | undefined,
+  model: RuntimeInfo,
+) {
+  return (
+    provider?.activation === "enabled" &&
+    credential === undefined &&
+    !hasConfiguredAuth(model) &&
+    ProviderPackages.usesAPIKeyAuth(model.package)
+  )
+}
+
 function withKeylessAuth(
   provider: Provider.Info | undefined,
   credential: Credential.Value | undefined,
   model: RuntimeInfo,
 ) {
-  const keyless =
-    provider?.activation === "enabled" &&
-    credential === undefined &&
-    !hasConfiguredAuth(model) &&
-    ProviderPackages.usesAPIKeyAuth(model.package)
-  return keyless ? { ...model, settings: { ...model.settings, apiKey: false } } : model
+  return isKeyless(provider, credential, model)
+    ? { ...model, settings: { ...model.settings, apiKey: false } }
+    : model
 }
 
 export const node = makeLocationNode({

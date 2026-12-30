@@ -290,6 +290,30 @@ describe("KiloFreePlugin", () => {
         expect(requests).toHaveLength(1)
         expect(requests[0].authorization).toBeNull()
         expect(requests[0].body).toMatchObject({ model: "kilo-auto/free" })
+        expect(resolved.fetch).toBeFunction()
+      }),
+    ),
+  )
+
+  it.effect("withholds the Kilo proxy fetch once the provider has a key", () =>
+    withEnv({ KILO_API_KEY: undefined }, () =>
+      Effect.gen(function* () {
+        const models = yield* Model.Service
+        yield* prepareKilo()
+        yield* addFreePlugin()
+        const model = required(yield* models.get(kiloID, freeID))
+        const resolve = () =>
+          Effect.gen(function* () {
+            const resolver = yield* ModelResolver.Service
+            return yield* resolver.resolveModel(model)
+          }).pipe(Effect.provide(ModelResolver.layer))
+
+        expect((yield* resolve()).fetch).toBeFunction()
+        yield* withEnv({ KILO_API_KEY: "secret" }, () =>
+          Effect.gen(function* () {
+            expect((yield* resolve()).fetch).toBeUndefined()
+          }),
+        )
       }),
     ),
   )
