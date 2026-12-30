@@ -203,9 +203,10 @@ Effect.gen(function* () {
     disableErrorReporting: true,
     teardown: (exit) =>
       defaultTeardown(exit, (code) => {
-        if (consumeRelaunch()) {
+        const requested = consumeRelaunch()
+        if (requested) {
           try {
-            if (relaunch()) return
+            if (relaunch(requested.sessionID)) return
           } catch {}
           process.stderr.write("Restart OpenCode to use the new version.\n")
         }

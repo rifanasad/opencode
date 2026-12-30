@@ -110,7 +110,7 @@ function ModalUpdate(props: Parameters<typeof DialogUpdate>[0]) {
   return <DialogUpdate {...props} />
 }
 
-function StackedUpdate(props: Parameters<typeof DialogUpdate>[0] & { dismissible?: () => boolean }) {
+function StackedUpdate(props: Parameters<typeof DialogUpdate>[0]) {
   const dialog = useDialog()
   onMount(() =>
     dialog.replace(
@@ -124,13 +124,13 @@ function StackedUpdate(props: Parameters<typeof DialogUpdate>[0] & { dismissible
         />
       ),
       undefined,
-      { dismissible: props.dismissible },
+      { key: "update" },
     ),
   )
   return null
 }
 
-test("escape keeps the update dialog open while an install is running", async () => {
+test("escape dismisses the update dialog while an install keeps running", async () => {
   await using temporary = await tmpdir()
   const [state, setState] = createSignal<UpdateState>({ type: "available", version: "2.0.0" })
   const app = await testRender(
@@ -146,7 +146,6 @@ test("escape keeps the update dialog open while an install is running", async ()
                     skip={() => {}}
                     install={() => Promise.resolve()}
                     restart={() => {}}
-                    dismissible={() => state().type !== "installing"}
                   />
                 </DialogProvider>
               </ToastProvider>
@@ -165,16 +164,59 @@ test("escape keeps the update dialog open while an install is running", async ()
     await app.waitForFrame(
       (frame) => frame.includes("Updating OpenCode") && frame.includes("Installing OpenCode 2.0.0"),
     )
-    expect(app.captureCharFrame()).not.toContain("esc")
+    expect(app.captureCharFrame()).toContain("esc")
 
     app.mockInput.pressEscape()
-    await app.waitForFrame((frame) => frame.includes("Installing OpenCode 2.0.0"))
-    expect(app.captureCharFrame()).toContain("Installing OpenCode 2.0.0")
+    await app.waitForFrame((frame) => !frame.includes("Installing OpenCode 2.0.0"))
+    expect(app.captureCharFrame()).not.toContain("Updating OpenCode")
+    expect(state().type).toBe("installing")
+  } finally {
+    app.renderer.destroy()
+  }
+})
 
-    setState({ type: "failed", message: "Update failed" })
-    await app.waitForFrame((frame) => frame.includes("Update failed"))
-    app.mockInput.pressEscape()
-    await app.waitForFrame((frame) => !frame.includes("Update failed") && !frame.includes("Update available"))
+test("installed updates offer Restart and Later with Restart focused", async () => {
+  await using temporary = await tmpdir()
+  const [state] = createSignal<UpdateState>({ type: "installed", version: "2.0.0" })
+  const ran: string[] = []
+  const app = await testRender(
+    () => (
+      <TestTuiContexts directory={temporary.path} paths={{ state: temporary.path }}>
+        <ConfigProvider config={createTuiResolvedConfig()}>
+          <ThemeProvider mode="dark" source={emptyThemeSource}>
+            <Keymap.Provider>
+              <ToastProvider>
+                <DialogProvider>
+                  <ModalUpdate
+                    state={state}
+                    skip={() => ran.push("later")}
+                    install={async () => {}}
+                    restart={() => ran.push("restart")}
+                  />
+                </DialogProvider>
+              </ToastProvider>
+            </Keymap.Provider>
+          </ThemeProvider>
+        </ConfigProvider>
+      </TestTuiContexts>
+    ),
+    { width: 80, height: 24, kittyKeyboard: true },
+  )
+
+  try {
+    app.renderer.start()
+    const frame = await app.waitForFrame(
+      (frame) => frame.includes("Update installed") && frame.includes("Restart") && frame.includes("Later"),
+    )
+    expect(frame).not.toContain("Skip")
+    app.mockInput.pressEnter()
+    await app.waitFor(() => ran.length === 1)
+    expect(ran).toEqual(["restart"])
+
+    app.mockInput.pressArrow("left")
+    app.mockInput.pressEnter()
+    await app.waitFor(() => ran.length === 2)
+    expect(ran).toEqual(["restart", "later"])
   } finally {
     app.renderer.destroy()
   }

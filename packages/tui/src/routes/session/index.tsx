@@ -224,7 +224,7 @@ export function Session(props: {
 
   createEffect(() => {
     const title = Locale.truncate(session()?.title ?? "", 50)
-    epilogue.session({ title, sessionID: session()?.id })
+    epilogue.session({ title, sessionID: route.sessionID })
   })
   onCleanup(() => epilogue.session())
   const descendantSessionIDs = createMemo(() => {

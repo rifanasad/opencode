@@ -46,8 +46,9 @@ export function DialogUpdate(props: {
         draft.update = next ? "auto" : "notify"
       })
       .then(() => {
-        // Enabling auto update checks right away when no result is known yet.
-        if (next && props.check && !check.loading) void refetch()
+        // Enabling auto update installs an available version through the provider's policy effect;
+        // otherwise check right away when no result is known yet.
+        if (next && props.check && !check.loading && props.state()?.type !== "available") void refetch()
       })
       .catch(toast.error)
       .finally(() => setSaving(false))
@@ -56,7 +57,8 @@ export function DialogUpdate(props: {
     const message = error()
     if (message) return { type: "check-failed" as const, message }
     const current = props.state()
-    if (current?.type === "installing") return current
+    // Installing and installed are final for this dialog pass: never let a stale check hide them.
+    if (current?.type === "installing" || current?.type === "installed") return current
     if (check.loading) return { type: "checking" as const }
     const unavailable = check()
     if (unavailable) return { type: "unavailable" as const, message: unavailable }
@@ -77,7 +79,7 @@ export function DialogUpdate(props: {
         run: toggleAutoUpdate,
       },
       {
-        label: "Skip",
+        label: type === "installed" ? "Later" : "Skip",
         run: () => {
           props.skip()
           dialog.clear()
@@ -118,9 +120,10 @@ export function DialogUpdate(props: {
               ? "Updating OpenCode"
               : state().type === "available" || state().type === "failed"
                 ? "Update available"
-                : "Update"
+                : state().type === "installed"
+                  ? "Update installed"
+                  : "Update"
           }
-          closeLabel={state().type === "installing" ? false : undefined}
         />
       }
       buttons={
@@ -142,7 +145,7 @@ export function DialogUpdate(props: {
             <Match when={current.type === "available"}>
               <text fg={theme.text.muted} wrapMode="word">
                 {autoUpdate()
-                  ? "An update is available. It installs automatically and restarts OpenCode."
+                  ? "An update is available. It installs automatically; restart when you're ready."
                   : "An update is available. After installing, use Restart to relaunch with the new version."}
               </text>
             </Match>
@@ -153,9 +156,7 @@ export function DialogUpdate(props: {
             </Match>
             <Match when={current.type === "installed"}>
               <text fg={theme.text.muted} wrapMode="word">
-                {autoUpdate()
-                  ? "Update successful! OpenCode is restarting with the new version."
-                  : "Update successful! Restart relaunches OpenCode with the new version."}
+                {"Update successful! Restart relaunches OpenCode with the new version, or choose Later to keep working."}
               </text>
             </Match>
             <Match when={current.type === "current"}>
@@ -176,7 +177,7 @@ export function DialogUpdate(props: {
       </Show>
       <text fg={theme.text.muted} wrapMode="word">
         {autoUpdate()
-          ? "Auto update: new versions install and restart OpenCode automatically."
+          ? "Auto update: new versions install automatically and wait for restart."
           : "Auto update off: new versions wait for you to install them."}
       </text>
     </DialogLayout>

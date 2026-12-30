@@ -13,7 +13,6 @@ import { Slot } from "../plugin/render"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
-import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 
 const placeholder = {
@@ -127,7 +126,6 @@ export function Home() {
 
 function UpdateNotification(props: { width: number }) {
   const update = useUpdateNotification()
-  const exit = useExit()
   const theme = useTheme()
   const [hovered, setHovered] = createSignal(false)
   const backdrop = () => (hovered() ? theme.background.action.primary.hovered : theme.background.base)
@@ -154,20 +152,17 @@ function UpdateNotification(props: { width: number }) {
               onMouseOut={() => setHovered(false)}
               onMouseUp={() => {
                 if (remote) return update.dismiss()
-                if (state.type === "installed") return exit()
                 update.open?.("notification")
               }}
             >
               <FadeInText fg={theme.text.muted} backdrop={backdrop()}>
                 <Show when={!remote}>
-                  <span style={{ fg: theme.text.action.primary.selected }}>
-                    {state.type === "installed" ? "/exit" : "/update"}
-                  </span>
+                  <span style={{ fg: theme.text.action.primary.selected }}>/update</span>
                 </Show>
                 {remote
                   ? "remote server update available"
                   : state.type === "installed"
-                    ? ` restart to use v${state.version}`
+                    ? ` to restart with v${state.version}`
                     : ` to install v${state.version}`}
               </FadeInText>
             </box>

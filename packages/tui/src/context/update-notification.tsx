@@ -27,6 +27,8 @@ export type UpdateSource = {
   readonly apply: (version: string) => Promise<void>
 }
 
+const UPDATE_DIALOG_KEY = "update"
+
 export const { use: useUpdateNotification, provider: UpdateNotificationProvider } = createSimpleContext({
   name: "UpdateNotification",
   init: (props: { updater?: UpdateSource }) => {
@@ -41,21 +43,70 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
     const [notifications, markNotification] = useStorage().store<{ versions: string[] }>("update-notifications", {
       initial: { versions: [] },
     })
+    let offeredVersion: string | undefined
     let restarting = false
 
-    const autoRestart = (version: string) => {
-      if (restarting || config.data.update !== "auto") return
-      restarting = true
-      epilogue.updatedVersion(version)
-      exit(undefined, { restart: true })
+    const isUpdateDialogOpen = () => dialog.key === UPDATE_DIALOG_KEY
+
+    const showDialog = () => {
+      if (!props.updater) return
+      const current = state()
+      // Presenting an installed result marks it offered, so closing it with Later or escape does not reopen it.
+      if (current?.type === "installed") offeredVersion = current.version
+      const status = current?.type
+      dialog.replace(
+        () => (
+          <DialogUpdate
+            check={status === undefined || status === "failed" ? check : undefined}
+            state={state}
+            skip={dismiss}
+            install={install}
+            restart={restart}
+          />
+        ),
+        undefined,
+        { key: UPDATE_DIALOG_KEY },
+      )
     }
+
+    // Keep the home banner in sync when a version that was offered for install finishes installing.
+    const noteInstalled = (version: string) => {
+      setNotification((current) => {
+        if (current?.source === "client" && current.type === "available" && current.version === version)
+          return { source: "client", type: "installed", version }
+        return current
+      })
+    }
+
+    // An installed update waits for an explicit Restart or Later. Never interrupt another dialog;
+    // the effect below presents the result as soon as the user returns to an empty dialog stack.
+    const presentInstalled = (version: string) => {
+      epilogue.updatedVersion(version)
+      setState({ type: "installed", version })
+      if (isUpdateDialogOpen()) offeredVersion = version
+    }
+
+    createEffect(() => {
+      const current = state()
+      const depth = dialog.stack.length
+      if (!props.updater || current?.type !== "installed") return
+      if (offeredVersion === current.version || depth > 0) return
+      offeredVersion = current.version
+      showDialog()
+    })
 
     const notify = (notice: Notice) => {
       if (!props.updater) return
-      // Every way out of the TUI after a local install tells the user to start the new version.
-      if (notice.type === "installed" && !(notice.source === "server" && notice.remote)) {
-        epilogue.updatedVersion(notice.version)
-        autoRestart(notice.version)
+      const local = !(notice.source === "server" && notice.remote)
+      if (local && notice.type === "installed") {
+        presentInstalled(notice.version)
+      } else if (local && notice.type === "available") {
+        const current = state()
+        if (current?.type !== "installing" && current?.type !== "installed") {
+          if (current?.type !== "available" || current.version !== notice.version) {
+            setState({ type: "available", version: notice.version })
+          }
+        }
       }
       if (
         notifications.versions.includes(`${notice.source}:${notice.version}`) ||
@@ -82,12 +133,12 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
       const updater = props.updater
       const current = state()
       if (!updater || !current || current.type !== "available") return
-      setState({ type: "installing", version: current.version })
-      await updater.apply(current.version).then(
+      const version = current.version
+      setState({ type: "installing", version })
+      await updater.apply(version).then(
         () => {
-          epilogue.updatedVersion(current.version)
-          setState({ type: "installed", version: current.version })
-          autoRestart(current.version)
+          noteInstalled(version)
+          presentInstalled(version)
         },
         (error) => setState({ type: "failed", message: errorMessage(error) }),
       )
@@ -106,25 +157,26 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
       if (signal.aborted) return
       if (result?.type === "unavailable") return result.message
       if (result?.type === "installed") {
-        epilogue.updatedVersion(result.version)
-        autoRestart(result.version)
+        noteInstalled(result.version)
+        presentInstalled(result.version)
+        return
       }
       setState(result)
     }
 
     const restart = () => {
+      if (restarting) return
       const current = state()
       if (current?.type !== "installed") return
+      restarting = true
       exit(undefined, { restart: true })
     }
 
-    // Turning auto update on while a version is available installs it right away;
-    // once it is installed, the same setting restarts OpenCode into the new version.
+    // Turning auto update on while a version is available installs it right away.
+    // Installed updates still wait for the user to choose Restart or Later.
     createEffect(() => {
       if (config.data.update !== "auto") return
-      const current = state()
-      if (current?.type === "available") void install()
-      else if (current?.type === "installed") autoRestart(current.version)
+      if (state()?.type === "available") void install()
     })
 
     const open = (origin: "manual" | "notification") => {
@@ -136,20 +188,7 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
       // The notification can predate an installation through /update.
       if (known && active?.type !== "installing" && !(active?.type === "installed" && active.version === known.version))
         setState({ type: known.type, version: known.version })
-      const status = state()?.type
-      dialog.replace(
-        () => (
-          <DialogUpdate
-            check={status === undefined || status === "failed" ? check : undefined}
-            state={state}
-            skip={dismiss}
-            install={install}
-            restart={restart}
-          />
-        ),
-        undefined,
-        { dismissible: () => state()?.type !== "installing" },
-      )
+      showDialog()
     }
 
     onMount(() => {

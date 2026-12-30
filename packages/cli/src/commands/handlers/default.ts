@@ -175,6 +175,6 @@ export default Runtime.handler(Commands, (input) =>
         runFork(effect)
       },
     }).pipe(Effect.provide(LayerNode.compile(Global.node)))
-    if (result?.restart) requestRelaunch()
+    if (result?.restart) requestRelaunch(result.sessionID)
   }),
 )

@@ -494,7 +494,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
     const text = epilogue({ session: result.session, updatedVersion: result.updatedVersion })
     if (text) process.stdout.write(text + "\n")
   })
-  return { restart: result.restart }
+  return {
+    restart: result.restart,
+    ...(result.session?.sessionID ? { sessionID: result.session.sessionID } : {}),
+  }
 })
 
 function App() {

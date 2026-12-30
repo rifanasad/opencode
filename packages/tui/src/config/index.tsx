@@ -86,7 +86,7 @@ export const Info = Schema.Struct({
     }),
   ).annotate({ description: "Color theme settings" }),
   update: Schema.optional(Schema.Literals(["disable", "notify", "auto"])).annotate({
-    description: "Update policy: disable checks, notify when an update is available, or install and restart automatically",
+    description: "Update policy: disable checks, notify when an update is available, or install automatically and wait for restart",
   }),
   keybinds: Schema.optional(TuiKeybind.KeybindOverrides).annotate({ description: "Custom key bindings" }),
   plugins: Schema.optional(Schema.Array(Plugin)).annotate({
