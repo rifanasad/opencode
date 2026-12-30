@@ -73,6 +73,8 @@ export const Plugin = define({
           "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel."
         item.mode = "subagent"
         item.permissions.push({ action: "question", resource: "*", effect: "deny" })
+        // Members report progress from background jobs where nobody can answer an ask, so team must be allowed.
+        item.permissions.push({ action: "team", resource: "*", effect: "allow" })
       })
 
       editor.update(Agent.ID.make("explore"), (item) => {
