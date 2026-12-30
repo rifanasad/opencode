@@ -2,7 +2,7 @@ import { createMemo, For, Show, createEffect, onMount, onCleanup } from "solid-j
 import { createStore } from "solid-js/store"
 import { TextAttributes, ScrollBoxRenderable } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
-import type { SessionInfo } from "@opencode/client"
+import type { ModelRef, SessionInfo } from "@opencode/client"
 import { useRoute, useRouteData } from "../../../context/route"
 import { useData } from "../../../context/data"
 import { useClient } from "../../../context/client"
@@ -23,6 +23,8 @@ interface SubagentEntry {
   jobs: string[]
   current: boolean
   prefix: string
+  // The model the subagent runs with, shown so the lead can see which model each member uses.
+  model?: ModelRef
 }
 
 const subagentTabMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
@@ -64,6 +66,7 @@ export function SubagentsTab(props: { sessionID: string }) {
           jobs: ownedJobs(jobs, session.id, (id) => data.session.get(id)?.parentID).map((job) => job.id),
           current: session.id === route.sessionID,
           prefix,
+          model: session.model,
         }
       },
     )
@@ -216,6 +219,7 @@ export function SubagentsTab(props: { sessionID: string }) {
               const cost = createMemo(() => data.session.cost(entry.sessionID))
               const status = createMemo(() => {
                 const parts: string[] = []
+                if (entry.model) parts.push(`${entry.model.id}:${entry.model.providerID}`)
                 if (cost() > 0) parts.push(subagentTabMoney.format(cost()))
                 if (entry.status === "running") parts.push("Running")
                 return parts.join(" · ")
