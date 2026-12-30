@@ -100,6 +100,7 @@ import { SessionSearchTools } from "../tool/plugin/session-search.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
+import { TeamTool } from "../tool/plugin/team.js"
 import { CodeModeAgentsPlugin } from "../tool/plugin/codemode-agents.js"
 import { CodeModeAgents } from "../codemode/agents.js"
 import { CodeModeApi } from "../codemode/api.js"
@@ -267,6 +268,7 @@ const pre = [
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
+  TeamTool.Plugin,
   CodeModeAgentsPlugin.Plugin,
   TodoTool.Plugin,
   WebSearchTool.Plugin,

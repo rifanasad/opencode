@@ -93,6 +93,7 @@ export const Plugin = define({
           { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "subagent", resource: "*", effect: "deny" },
+          { action: "team", resource: "*", effect: "allow" },
           { action: "external_directory", resource: "*", effect: "allow" },
         )
         // Only full Code Mode, where scripts reach files and the web through this same policy. Without it explore keeps

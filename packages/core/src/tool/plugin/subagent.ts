@@ -63,7 +63,7 @@ export const Output = Schema.Struct({
 export const description = [
   "Spawns an agent in a child session to work on the specified task.",
   'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message when the child goes idle.',
-  "TEAM RECRUITMENT: When the user asks you to use subagents, delegate, or form a team, you are the team lead. Plan the work, define distinct roles, and recruit a team of 2-4 members by calling this tool in parallel in the same turn. Give each member a role-named description and a complete brief in prompt. Keep a roster of each member's sessionID, role, assignment, and status. Continue useful lead work while they run; do not duplicate delegated work or end the task after launching the team.",
+  "TEAM RECRUITMENT: When the user asks you to use a subagent or subagents, delegate, or form a team, you are the team lead. Plan the work, define distinct roles, and recruit a team of 2-4 members by calling this tool in parallel in the same turn. Give each member a role-named description and a complete brief in prompt. Keep a roster of each member's sessionID, role, assignment, and status. Continue useful lead work while they run; do not duplicate delegated work or end the task after launching the team. When the `team` tool is available, record the shared plan with `team` action `plan`, check live status with `team` action `roster`, and members send brief progress or blocker updates with `team` action `update`.",
   "Each member starts with fresh context, so include all relevant context and instructions when you don't pass a sessionID. Reuse an existing member with sessionID for follow-ups, revisions, or more work.",
   "Integrate and verify every member's result before your final answer. Use a single member only for a genuinely small one-off task or when the user explicitly asks for one.",
   "Do not sleep, poll, or proactively check on a member's progress; reports wake you when a member goes idle.",
@@ -199,12 +199,24 @@ export const Plugin = {
                 ((yield* sessions.active).has(existing.id) || (yield* jobs.get(existing.id))?.status === "running")
               yield* context.progress({ sessionID: child.id, status: "running" })
 
+              // New children inherit the parent session's permissions, so the child's effective policy decides
+              // whether it can see and use the team tool.
+              const childPolicy = Permission.Policy.fromRules(
+                agent.permissions,
+                (existing?.permissions ?? parent.permissions) ?? [],
+              )
+              const teamPrompt = Permission.Policy.isActionDenied(childPolicy, "team")
+                ? []
+                : [
+                    "You are a member of your lead's team. Use the `team` tool (action: `update`) to send brief progress or blocker updates to your lead while you work; your final response is your report.",
+                  ]
+
               yield* sessions
                 .prompt({
                   sessionID: child.id,
                   text:
                     existing === undefined
-                      ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
+                      ? ["You are a subagent spawned by another session.", ...teamPrompt, input.prompt].join("\n")
                       : input.prompt,
                   ...(running ? {} : { resume: false }),
                 })
@@ -270,7 +282,7 @@ export const Plugin = {
           { id: Provider.ID.make("kilo"), name: "Kilo" },
         ]
         const sections: string[] = [
-          "Team recruitment: when the user asks for subagents, delegation, or a team, act as team lead: recruit 2-4 members with distinct roles in parallel, keep a roster, follow up with sessionID, and integrate every report.",
+          "Team recruitment: when the user asks for a subagent or subagents, delegation, or a team, act as team lead: recruit 2-4 members with distinct roles in parallel, keep a roster, follow up with sessionID, and integrate every report. When the `team` tool is available, record the plan with `team` action `plan`, check `team` action `roster`, and members send progress or blocker updates with `team` action `update`.",
         ]
         if (available.length > 0)
           sections.push(

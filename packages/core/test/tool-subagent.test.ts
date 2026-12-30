@@ -57,6 +57,8 @@ const overrideModel = Model.Ref.make({
   variant: Model.VariantID.make("fast"),
 })
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+const teamMemberLine =
+  "You are a member of your lead's team. Use the `team` tool (action: `update`) to send brief progress or blocker updates to your lead while you work; your final response is your report."
 
 const outputSessionID = (value: unknown) =>
   Schema.decodeUnknownSync(Schema.Struct({ sessionID: Session.ID }))(value).sessionID
@@ -255,6 +257,9 @@ test("subagent wording describes one report when the child goes idle", () => {
   expect(SubagentTool.description).toContain("you are the team lead")
   expect(SubagentTool.description).toContain("recruit a team of 2-4 members by calling this tool in parallel")
   expect(SubagentTool.description).toContain("Integrate and verify every member's result")
+  expect(SubagentTool.description).toContain("`team` action `plan`")
+  expect(SubagentTool.description).toContain("`team` action `roster`")
+  expect(SubagentTool.description).toContain("`team` action `update`")
 })
 
 it.effect("shows recent, OpenCode, and Kilo free-tier models for subagent selection", () =>
@@ -367,8 +372,11 @@ it.effect("shows recent, OpenCode, and Kilo free-tier models for subagent select
         options: {},
       })
       const description = event.tools[SubagentTool.name].description
-      expect(description).toContain("Team recruitment: when the user asks for subagents, delegation, or a team")
+      expect(description).toContain("Team recruitment: when the user asks for a subagent or subagents, delegation, or a team")
       expect(description).toContain("recruit 2-4 members with distinct roles in parallel")
+      expect(description).toContain("`team` action `plan`")
+      expect(description).toContain("`team` action `roster`")
+      expect(description).toContain("`team` action `update`")
       expect(description).toContain("Available subagents:")
       expect(description).toContain("- helper: Helper subagent")
       expect(description).toContain("Recent models for the subagent `model` parameter (providerID/modelID):")
@@ -682,7 +690,7 @@ describe("SubagentTool", () => {
             model: childModel,
           })
           expect((yield* sessions.inbox(child.id)).find((message) => message.type === "user")?.payload.text).toBe(
-            "You are a subagent spawned by another session.\nreview this",
+            ["You are a subagent spawned by another session.", teamMemberLine, "review this"].join("\n"),
           )
 
           const fallback = yield* executeTool(registry, {
@@ -697,6 +705,52 @@ describe("SubagentTool", () => {
           })
           const fallbackChild = yield* sessions.get(outputSessionID(fallback.metadata))
           expect(fallbackChild).toMatchObject({ parentID: parent.id, model: parentModel })
+        }),
+      ),
+    ),
+  )
+
+  it.live("gates the team member prompt on the child agent's team permission", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          yield* Agent.Service.use((agents) =>
+            agents.transform((editor) => {
+              editor.update(Agent.ID.make("restricted"), (agent) => {
+                agent.mode = "subagent"
+                agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
+              })
+            }),
+          ).pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const spawn = (id: string, agent: string) =>
+            executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id,
+                name: SubagentTool.name,
+                input: { agent, description: "team gating", prompt: "review this" },
+              },
+            })
+
+          const restricted = yield* spawn("call-restricted", "restricted")
+          const restrictedChild = yield* sessions.get(outputSessionID(restricted.metadata))
+          expect(
+            (yield* sessions.inbox(restrictedChild.id)).find((message) => message.type === "user")?.payload.text,
+          ).toBe("You are a subagent spawned by another session.\nreview this")
+
+          const allowed = yield* spawn("call-allowed", "reviewer")
+          const allowedChild = yield* sessions.get(outputSessionID(allowed.metadata))
+          expect(
+            (yield* sessions.inbox(allowedChild.id)).find((message) => message.type === "user")?.payload.text,
+          ).toBe(["You are a subagent spawned by another session.", teamMemberLine, "review this"].join("\n"))
         }),
       ),
     ),
@@ -748,7 +802,10 @@ describe("SubagentTool", () => {
             (yield* sessions.inbox(childID)).flatMap((message) =>
               message.type === "user" ? [message.payload.text] : [],
             ),
-          ).toEqual(["You are a subagent spawned by another session.\nreview this", "continue this"])
+          ).toEqual([
+            ["You are a subagent spawned by another session.", teamMemberLine, "review this"].join("\n"),
+            "continue this",
+          ])
           expect(second).toMatchObject({
             status: "completed",
             output: { status: "running" },
