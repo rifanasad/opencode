@@ -1,25 +1,23 @@
 import path from "path"
 import { Global } from "@opencode/util/global"
 import { isRecord } from "@opencode/util/record"
-import {
-  KILO_PROXY_USER_AGENT,
-  loadDefaultCandidates,
-  normalizeProxy,
-} from "./kilo-proxy-sources.js"
+import { KILO_PROXY_USER_AGENT, loadDefaultCandidates, normalizeProxy } from "./kilo-proxy-sources.js"
 
 export const KILO_BASE_URL = "https://api.kilo.ai/api/gateway"
-const KILO_MODELS_URL = `${KILO_BASE_URL}/models`
+const KILO_CHAT_URL = `${KILO_BASE_URL}/chat/completions`
 
 const DIRECT_COOLDOWN_MS = 60_000
 const PROXY_COOLDOWN_MS = 5 * 60_000
 const PROXY_LIMIT_COOLDOWN_MS = 10 * 60_000
 const VALIDATION_FAILURE_COOLDOWN_MS = 10 * 60_000
 const HEALTHY_TTL_MS = 5 * 60_000
-const LOOKUP_BUDGET_MS = 18_000
-const MAX_VALIDATIONS_PER_LOOKUP = 96
-const VALIDATION_BATCH_SIZE = 24
+// Public proxies are mostly dead or slow, so a lookup validates wide concurrent batches before giving up.
+const LOOKUP_BUDGET_MS = 25_000
+const MAX_VALIDATIONS_PER_LOOKUP = 640
+const VALIDATION_BATCH_SIZE = 128
+const VALIDATION_TIMEOUT_MS = 7_000
 const PROXY_HEADER_TIMEOUT_MS = 10_000
-const DEFAULT_MAX_PROXY_ATTEMPTS = 6
+const DEFAULT_MAX_PROXY_ATTEMPTS = 8
 const PROXY_FAILURE_STATUSES = new Set([407, 502, 504])
 // Kilo's free tier advertises short retry windows on 429s. Honoring them recovers most limits without
 // spending time discovering an often-dead public proxy, so a bounded direct retry runs before proxies.
@@ -27,6 +25,12 @@ const DEFAULT_DIRECT_RETRIES = 2
 const DIRECT_RETRY_MAX_WAIT_MS = 5_000
 const KILO_PROXY_CACHE_FILE = "kilo-proxy.json"
 const KILO_PROXY_CACHE_LIMIT = 20
+const KILO_VALIDATION_PROBE = JSON.stringify({
+  model: "kilo-auto/free",
+  messages: [{ role: "user", content: "Reply with OK" }],
+  max_tokens: 1,
+  stream: false,
+})
 
 type FetchInput = Parameters<typeof fetch>[0]
 
@@ -65,25 +69,37 @@ async function discard(response: Response | undefined) {
   } catch {}
 }
 
+/**
+ * Public proxies can answer `/models` while their egress IP is still blocked from chat completions, so
+ * validation sends the smallest real chat request and accepts only a completion response.
+ */
 async function validateProxy(
   fetchImpl: typeof globalThis.fetch,
   proxy: string,
   signal?: AbortSignal,
-  timeoutMs = 4_000,
+  timeoutMs = VALIDATION_TIMEOUT_MS,
 ): Promise<boolean> {
   const timeout = AbortSignal.timeout(timeoutMs)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
-    const response = await fetchImpl(KILO_MODELS_URL, {
-      method: "GET",
-      headers: { accept: "application/json", "user-agent": KILO_PROXY_USER_AGENT },
+    const response = await fetchImpl(KILO_CHAT_URL, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "user-agent": KILO_PROXY_USER_AGENT,
+      },
+      body: KILO_VALIDATION_PROBE,
       proxy,
       signal: combined,
       timeout: false,
     })
-    const healthy = response.status === 200
-    await discard(response)
-    return healthy
+    if (response.status !== 200) {
+      await discard(response)
+      return false
+    }
+    const data: unknown = await response.json()
+    return isRecord(data) && Array.isArray(data.choices) && data.choices.length > 0
   } catch {
     return false
   }
@@ -198,7 +214,9 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   let pool: readonly string[] = []
   let cursor = 0
   let goodProxies: string[] = []
+  const cachedCandidates: string[] = []
   let cacheSeeded = false
+  let acquireTail: Promise<unknown> = Promise.resolve()
 
   const isCooling = (proxy: string) => (cooldowns.get(proxy) ?? 0) > now()
 
@@ -227,16 +245,27 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   }
 
   const succeedProxy = (proxy: string) => {
+    const previous = currentProxy
     currentProxy = proxy
     cooldowns.delete(proxy)
     if (healthySet.delete(proxy)) {
       healthy = healthy.filter((item) => item !== proxy)
       healthyAt.delete(proxy)
     }
-    if (saveCache) {
-      goodProxies = [proxy, ...goodProxies.filter((item) => item !== proxy)].slice(0, KILO_PROXY_CACHE_LIMIT)
-      void saveCache(goodProxies).catch(() => {})
+    if (!saveCache) return
+    const extras = healthy.filter((item) => !isCooling(item) && now() - (healthyAt.get(item) ?? 0) <= HEALTHY_TTL_MS)
+    const next: string[] = []
+    for (const item of [proxy, ...extras, ...goodProxies]) {
+      if (next.includes(item) || isCooling(item)) continue
+      next.push(item)
+      if (next.length >= KILO_PROXY_CACHE_LIMIT) break
     }
+    const changed =
+      previous !== proxy ||
+      next.length !== goodProxies.length ||
+      next.some((item, index) => item !== goodProxies[index])
+    goodProxies = next
+    if (changed) void saveCache(next).catch(() => {})
   }
 
   const failProxy = (proxy: string, durationMs = PROXY_COOLDOWN_MS) => {
@@ -244,29 +273,41 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     cool(proxy, durationMs)
   }
 
-  const refreshPool = async (signal?: AbortSignal) => {
-    let loaded: readonly string[] = []
-    try {
-      loaded = await loadCandidates(signal)
-    } catch {
-      loaded = []
-    }
-    const normalized: string[] = []
-    const seen = new Set<string>()
-    for (const candidate of loaded) {
-      const proxy = normalizeProxy(candidate)
-      if (!proxy || seen.has(proxy)) continue
-      seen.add(proxy)
-      normalized.push(proxy)
-    }
-    pool = normalized
-    cursor = 0
-    return normalized.length > 0
+  let poolRefresh: Promise<boolean> | undefined
+  const refreshPool = (signal?: AbortSignal): Promise<boolean> => {
+    if (poolRefresh) return poolRefresh
+    const load = (async () => {
+      let loaded: readonly string[] = []
+      try {
+        loaded = await loadCandidates(signal)
+      } catch {
+        loaded = []
+      }
+      const normalized: string[] = []
+      const seen = new Set<string>()
+      for (const candidate of loaded) {
+        const proxy = normalizeProxy(candidate)
+        if (!proxy || seen.has(proxy)) continue
+        seen.add(proxy)
+        normalized.push(proxy)
+      }
+      pool = normalized
+      cursor = 0
+      return normalized.length > 0
+    })()
+    poolRefresh = load.finally(() => {
+      poolRefresh = undefined
+    })
+    return poolRefresh
   }
 
   const validateBatch = (candidates: readonly string[], signal?: AbortSignal) =>
     new Promise<string | undefined>((resolve) => {
       if (candidates.length === 0) {
+        resolve(undefined)
+        return
+      }
+      if (signal?.aborted) {
         resolve(undefined)
         return
       }
@@ -277,9 +318,11 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         settled = true
         resolve(undefined)
       }
-      if (signal?.aborted) {
-        resolve(undefined)
-        return
+      const finish = (proxy?: string) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener("abort", onAbort)
+        resolve(proxy)
       }
       signal?.addEventListener("abort", onAbort, { once: true })
       for (const proxy of candidates) {
@@ -292,9 +335,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
           }
           if (ok) {
             if (!settled) {
-              settled = true
-              signal?.removeEventListener("abort", onAbort)
-              resolve(proxy)
+              finish(proxy)
             } else if (!signal?.aborted) {
               markHealthy(proxy)
             }
@@ -302,73 +343,100 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
             cool(proxy, VALIDATION_FAILURE_COOLDOWN_MS)
           }
           remaining -= 1
-          if (remaining === 0 && !settled) {
-            settled = true
-            signal?.removeEventListener("abort", onAbort)
-            resolve(undefined)
-          }
+          if (remaining === 0) finish(undefined)
         })()
       }
     })
 
-  const acquireProxy = async (
+  const acquireProxyLocked = async (
     exclude: ReadonlySet<string>,
     signal?: AbortSignal,
   ): Promise<string | undefined> => {
+    if (currentProxy !== undefined && !exclude.has(currentProxy) && !isCooling(currentProxy)) {
+      return currentProxy
+    }
     if (loadCache && !cacheSeeded) {
       cacheSeeded = true
       try {
         const remembered = await loadCache()
         goodProxies = [...remembered]
-        for (const proxy of remembered) {
-          if (healthySet.has(proxy) || isCooling(proxy) || proxy === currentProxy) continue
-          healthySet.add(proxy)
-          healthy.push(proxy)
-          healthyAt.set(proxy, now())
+        for (const entry of remembered) {
+          const proxy = normalizeProxy(entry)
+          if (!proxy || cachedCandidates.includes(proxy)) continue
+          cachedCandidates.push(proxy)
         }
       } catch {}
     }
     const deadline = now() + LOOKUP_BUDGET_MS
     let validated = 0
     let refreshed = false
+    let poolLoad: Promise<boolean> | undefined
     while (!signal?.aborted && validated < MAX_VALIDATIONS_PER_LOOKUP && now() < deadline) {
-      const cached = takeHealthy(exclude)
-      if (cached) return cached
-      if (pool.length === 0 || cursor >= pool.length) {
-        if (refreshed) break
-        refreshed = true
-        if (!(await refreshPool(signal))) break
-      }
+      const ready = takeHealthy(exclude)
+      if (ready) return ready
       const batch: string[] = []
-      while (
-        cursor < pool.length &&
-        batch.length < VALIDATION_BATCH_SIZE &&
-        validated < MAX_VALIDATIONS_PER_LOOKUP
-      ) {
-        const proxy = pool[cursor++]!
-        if (exclude.has(proxy) || isCooling(proxy) || healthySet.has(proxy)) continue
+      const queued = new Set<string>()
+      const add = (proxy: string) => {
+        if (batch.length >= VALIDATION_BATCH_SIZE) return
+        if (queued.has(proxy) || exclude.has(proxy) || isCooling(proxy) || healthySet.has(proxy)) return
+        queued.add(proxy)
         batch.push(proxy)
-        validated += 1
       }
-      if (batch.length === 0) {
-        if (cursor >= pool.length) break
-        continue
+      for (const proxy of cachedCandidates) {
+        if (batch.length >= VALIDATION_BATCH_SIZE) break
+        add(proxy)
       }
-      const found = await validateBatch(batch, signal)
+      if (batch.length < VALIDATION_BATCH_SIZE) {
+        if (poolLoad) {
+          await poolLoad
+          poolLoad = undefined
+          if (signal?.aborted) return undefined
+        }
+        if (!refreshed && (pool.length === 0 || cursor >= pool.length)) {
+          refreshed = true
+          // A filled cache batch validates while the public list loads, so slow sources never delay cached proxies.
+          if (batch.length > 0) {
+            poolLoad = refreshPool(signal)
+          } else {
+            await refreshPool(signal)
+            if (signal?.aborted) return undefined
+          }
+        }
+        while (!poolLoad && batch.length < VALIDATION_BATCH_SIZE && cursor < pool.length) {
+          add(pool[cursor++]!)
+        }
+      }
+      if (batch.length === 0) break
+      validated += batch.length
+      const remaining = deadline - now()
+      if (remaining <= 0) break
+      const budget = AbortSignal.timeout(Math.max(1, Math.ceil(remaining)))
+      const batchSignal = signal ? AbortSignal.any([signal, budget]) : budget
+      const found = await validateBatch(batch, batchSignal)
       if (signal?.aborted) return undefined
       if (found) return found
     }
     return takeHealthy(exclude)
   }
 
+  // Discovery validates many candidates over several networks calls; serialize it so a burst of parallel
+  // requests shares one working proxy instead of launching duplicate lookups.
+  const acquireProxy = (exclude: ReadonlySet<string>, signal?: AbortSignal): Promise<string | undefined> => {
+    const run = acquireTail.then(
+      () => acquireProxyLocked(exclude, signal),
+      () => acquireProxyLocked(exclude, signal),
+    )
+    acquireTail = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
   const directAttempt = (input: FetchInput, request: BunFetchRequestInit) =>
     baseFetch(attemptInput(input, request), request)
 
-  const proxyAttempt = async (
-    input: FetchInput,
-    request: BunFetchRequestInit,
-    proxy: string,
-  ) => {
+  const proxyAttempt = async (input: FetchInput, request: BunFetchRequestInit, proxy: string) => {
     const controller = new AbortController()
     const callerSignal = request.signal ?? undefined
     const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal
@@ -383,17 +451,14 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     }
   }
 
-  const proxyFetch = async (
-    input: FetchInput,
-    init?: BunFetchRequestInit,
-  ): Promise<Response> => {
+  const proxyFetch = async (input: FetchInput, init?: BunFetchRequestInit): Promise<Response> => {
     const request = await prepareRequest(input, init)
     const signal = request.signal ?? undefined
     throwIfAborted(signal)
 
     let directResponse: Response | undefined
     let directError: unknown
-    const skipDirect = now() < directCooldownUntil && currentProxy !== undefined
+    const skipDirect = now() < directCooldownUntil
     if (!skipDirect) {
       let retries = 0
       for (;;) {
@@ -402,7 +467,8 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
           if (response.status !== 429) return response
           // A short advertised window usually clears on its own; retrying directly beats proxy discovery.
           const wait = retryAfterMs(response)
-          if (wait !== undefined && wait <= directRetryMaxWaitMs && retries < directRetries) {
+          const retryAllowed = response.headers.get("x-should-retry") !== "false"
+          if (retryAllowed && wait !== undefined && wait <= directRetryMaxWaitMs && retries < directRetries) {
             await discard(response)
             await sleep(wait, signal)
             retries += 1
@@ -414,7 +480,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         } catch (error) {
           if (signal?.aborted) throw abortReason(signal)
           directError = error
-          if (currentProxy === undefined) throw error
           break
         }
       }
@@ -428,11 +493,10 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         throw abortReason(signal)
       }
       const sticky =
-        currentProxy !== undefined && !excluded.has(currentProxy) && !isCooling(currentProxy)
-          ? currentProxy
-          : undefined
+        currentProxy !== undefined && !excluded.has(currentProxy) && !isCooling(currentProxy) ? currentProxy : undefined
       const proxy = sticky ?? (await acquireProxy(excluded, signal))
       if (!proxy) break
+      currentProxy = proxy
       let response: Response
       try {
         response = await proxyAttempt(input, request, proxy)
