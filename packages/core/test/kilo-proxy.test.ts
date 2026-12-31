@@ -235,6 +235,90 @@ describe("Kilo proxy fetch", () => {
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("firstsecond")
   })
+
+  test("retries a direct 429 that advertises a short retry window instead of using a proxy", async () => {
+    let directAttempts = 0
+    const mock = mockFetch(() => {
+      directAttempts += 1
+      if (directAttempts === 1) return new Response("limit", { status: 429, headers: { "retry-after": "0" } })
+      return status(200, "recovered")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => {
+        throw new Error("proxies must not load when a direct retry recovers")
+      },
+      validate: async () => {
+        throw new Error("proxies must not validate when a direct retry recovers")
+      },
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("recovered")
+    expect(directAttempts).toBe(2)
+    expect(mock.calls.every((call) => call.proxy === undefined)).toBe(true)
+  })
+
+  test("falls through to proxies when a direct 429 advertises no retry window", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "direct limit") : status(200, "via proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("seeds the healthy pool from a remembered proxy cache and skips discovery", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "direct limit") : status(200, "via cached proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => {
+        throw new Error("public pool must not load when a cached proxy is healthy")
+      },
+      validate: async () => {
+        throw new Error("cached proxies must not need re-validation")
+      },
+      loadCache: async () => [proxyURL(proxy1)],
+      saveCache: async () => {},
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("via cached proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("records a working proxy to the cache for later sessions", async () => {
+    const saved: string[][] = []
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "direct limit") : status(200, "via proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+      saveCache: async (proxies) => {
+        saved.push([...proxies])
+      },
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(saved).toEqual([[proxyURL(proxy1)]])
+  })
 })
 
 describe("Kilo proxy list parsing", () => {
