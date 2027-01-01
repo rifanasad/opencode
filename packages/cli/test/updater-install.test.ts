@@ -875,3 +875,72 @@ it.live("termux updates refuse binaries that fail the published sha256", () =>
     }),
   ),
 )
+
+it.live("termux updates retry transient network failures before succeeding", () =>
+  withTermuxUpdate(
+    Effect.gen(function* () {
+      const payload = "recovered-termux-binary"
+      const sha256 = createHash("sha256").update(payload).digest("hex")
+      const version = "2.6.7-termux.4"
+      let metadataAttempts = 0
+      let binaryAttempts = 0
+      const test = yield* fixture(
+        () => ({}),
+        "@opencode/cli",
+        false,
+        "@opencode/cli",
+        undefined,
+        undefined,
+        (url) => {
+          if (url.includes("/latest.json")) {
+            metadataAttempts += 1
+            if (metadataAttempts === 1) throw new TypeError("Unable to connect. Is the computer able to access the url?")
+            return Response.json({ version, asset: "opencode-android-arm64", sha256 })
+          }
+          if (url.includes("/opencode-android-arm64")) {
+            binaryAttempts += 1
+            if (binaryAttempts === 1) return new Response("upstream unavailable", { status: 503 })
+            return new Response(payload)
+          }
+          return new Response("not found", { status: 404 })
+        },
+      )
+
+      yield* test.updater.upgrade("termux", version)
+
+      expect(metadataAttempts).toBe(2)
+      expect(binaryAttempts).toBe(2)
+      expect(readFileSync(test.executable, "utf8")).toBe(payload)
+    }),
+  ),
+)
+
+it.live("termux updates fail fast on permanent release errors", () =>
+  withTermuxUpdate(
+    Effect.gen(function* () {
+      let metadataAttempts = 0
+      const test = yield* fixture(
+        () => ({}),
+        "@opencode/cli",
+        false,
+        "@opencode/cli",
+        undefined,
+        undefined,
+        (url) => {
+          if (url.includes("/latest.json")) {
+            metadataAttempts += 1
+            return new Response("missing", { status: 404 })
+          }
+          throw new Error(`unexpected request: ${url}`)
+        },
+      )
+
+      const error = yield* test.updater.upgrade("termux", "2.6.7-termux.5").pipe(Effect.flip)
+
+      expect(error).toBeInstanceOf(Updater.UpgradeError)
+      expect(error.message).toContain("GitHub returned HTTP 404")
+      expect(metadataAttempts).toBe(1)
+      expect(readFileSync(test.executable, "utf8")).toBe("binary")
+    }),
+  ),
+)

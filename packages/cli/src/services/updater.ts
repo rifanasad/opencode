@@ -2,7 +2,7 @@ import { Global } from "@opencode/util/global"
 import { AppProcess } from "@opencode/util/process"
 import { EffectFlock } from "@opencode/util/effect-flock"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_VERSION } from "../version"
-import { Context, Duration, Effect, FileSystem, Layer, Option, Ref, Schema } from "effect"
+import { Context, Duration, Effect, FileSystem, Layer, Option, Ref, Schedule, Schema } from "effect"
 import { ChildProcess } from "effect/process"
 import { createHash } from "node:crypto"
 import { parse, type ParseError } from "jsonc-parser"
@@ -54,6 +54,16 @@ export class UpgradeError extends Error {
     this.command = input.command
     this.retry = input.retry
   }
+}
+
+// Marks failures worth retrying on flaky Android networks while keeping the public UpgradeError shape.
+class RetryableUpgradeError extends UpgradeError {}
+
+const TERMUX_UPDATE_RETRIES = 2
+const TERMUX_UPDATE_RETRY_SCHEDULE = Schedule.exponential("500 millis")
+
+function isTransientHttpStatus(status: number) {
+  return status === 408 || status === 429 || status >= 500
 }
 
 const decodeVpPackages = Schema.decodeUnknownOption(
@@ -260,45 +270,58 @@ const make = Effect.gen(function* () {
   })
 
   const termuxRelease = Effect.fnUntraced(function* () {
-    const failure = (detail: string, cause?: unknown) =>
-      new UpgradeError(
-        {
-          title: "Could not check for the Termux build update",
-          detail,
-          retry: "Check your network, then run /update or `opencode upgrade` again.",
-        },
-        cause === undefined ? undefined : { cause },
-      )
-    const response = yield* Effect.tryPromise({
-      try: (signal) =>
-        fetch(`${TERMUX_UPDATE_META}?t=${Date.now()}`, {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-          headers: { Accept: "application/json", "Cache-Control": "no-cache" },
-        }),
-      catch: (cause) => failure(errorDetail(cause), cause),
+    const failure = (detail: string, options: { readonly cause?: unknown; readonly retryable?: boolean } = {}) => {
+      const input = {
+        title: "Could not check for the Termux build update",
+        detail,
+        retry: "Check your network, then run /update or `opencode upgrade` again.",
+      }
+      const errorOptions = options.cause === undefined ? undefined : { cause: options.cause }
+      return options.retryable ? new RetryableUpgradeError(input, errorOptions) : new UpgradeError(input, errorOptions)
+    }
+    const attempt = Effect.gen(function* () {
+      const response = yield* Effect.tryPromise({
+        try: (signal) =>
+          fetch(`${TERMUX_UPDATE_META}?t=${Date.now()}`, {
+            signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+            headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+          }),
+        catch: (cause) => failure(errorDetail(cause), { cause, retryable: true }),
+      })
+      if (!response.ok)
+        return yield* Effect.fail(
+          failure(`GitHub returned HTTP ${response.status} for the ${TERMUX_UPDATE_TAG} release.`, {
+            retryable: isTransientHttpStatus(response.status),
+          }),
+        )
+      const text = yield* Effect.tryPromise({
+        try: () => response.text(),
+        catch: (cause) => failure(errorDetail(cause), { cause, retryable: true }),
+      })
+      const metadata = Option.getOrUndefined(decodeTermuxMetadata(text))
+      if (!metadata || !metadata.asset || !metadata.sha256 || !parseReleaseVersion(metadata.version))
+        return yield* Effect.fail(failure("The Termux release metadata is incomplete or invalid."))
+      return { package: metadata.asset, version: metadata.version, sha256: metadata.sha256 }
     })
-    if (!response.ok)
-      return yield* Effect.fail(failure(`GitHub returned HTTP ${response.status} for the ${TERMUX_UPDATE_TAG} release.`))
-    const text = yield* Effect.tryPromise({
-      try: () => response.text(),
-      catch: (cause) => failure(errorDetail(cause), cause),
-    })
-    const metadata = Option.getOrUndefined(decodeTermuxMetadata(text))
-    if (!metadata || !metadata.asset || !metadata.sha256 || !parseReleaseVersion(metadata.version))
-      return yield* Effect.fail(failure("The Termux release metadata is incomplete or invalid."))
-    return { package: metadata.asset, version: metadata.version, sha256: metadata.sha256 }
+    return yield* attempt.pipe(
+      Effect.retry({
+        times: TERMUX_UPDATE_RETRIES,
+        schedule: TERMUX_UPDATE_RETRY_SCHEDULE,
+        while: (error) => error instanceof RetryableUpgradeError,
+      }),
+    )
   })
 
   const termuxInstall = Effect.fnUntraced(function* (version: string) {
-    const failure = (title: string, detail: string, cause?: unknown) =>
-      new UpgradeError(
-        {
-          title,
-          detail,
-          retry: "Try again later, or download the latest release from GitHub.",
-        },
-        cause === undefined ? undefined : { cause },
-      )
+    const failure = (title: string, detail: string, cause?: unknown, retryable = false) => {
+      const input = {
+        title,
+        detail,
+        retry: "Try again later, or download the latest release from GitHub.",
+      }
+      const errorOptions = cause === undefined ? undefined : { cause }
+      return retryable ? new RetryableUpgradeError(input, errorOptions) : new UpgradeError(input, errorOptions)
+    }
     const metadata = yield* termuxRelease()
     if (metadata.version !== version)
       return yield* Effect.fail(
@@ -307,24 +330,36 @@ const make = Effect.gen(function* () {
           `Requested ${version}, but the latest Termux release is now ${metadata.version}.`,
         ),
       )
-    const response = yield* Effect.tryPromise({
-      try: (signal) =>
-        fetch(`${TERMUX_UPDATE_BINARY}?t=${Date.now()}`, {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
-          headers: { Accept: "application/octet-stream", "Cache-Control": "no-cache" },
-        }),
-      catch: (cause) => failure("Could not download the Termux build", errorDetail(cause), cause),
-    })
-    if (!response.ok)
-      return yield* Effect.fail(
-        failure("Could not download the Termux build", `GitHub returned HTTP ${response.status}.`),
-      )
-    const bytes = new Uint8Array(
-      yield* Effect.tryPromise({
-        try: () => response.arrayBuffer(),
-        catch: (cause) => failure("Could not download the Termux build", errorDetail(cause), cause),
+    const download = Effect.gen(function* () {
+      const response = yield* Effect.tryPromise({
+        try: (signal) =>
+          fetch(`${TERMUX_UPDATE_BINARY}?t=${Date.now()}`, {
+            signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+            headers: { Accept: "application/octet-stream", "Cache-Control": "no-cache" },
+          }),
+        catch: (cause) => failure("Could not download the Termux build", errorDetail(cause), cause, true),
+      })
+      if (!response.ok)
+        return yield* Effect.fail(
+          failure(
+            "Could not download the Termux build",
+            `GitHub returned HTTP ${response.status}.`,
+            undefined,
+            isTransientHttpStatus(response.status),
+          ),
+        )
+      return yield* Effect.tryPromise({
+        try: async () => new Uint8Array(await response.arrayBuffer()),
+        catch: (cause) => failure("Could not download the Termux build", errorDetail(cause), cause, true),
+      })
+    }).pipe(
+      Effect.retry({
+        times: TERMUX_UPDATE_RETRIES,
+        schedule: TERMUX_UPDATE_RETRY_SCHEDULE,
+        while: (error) => error instanceof RetryableUpgradeError,
       }),
     )
+    const bytes = yield* download
     const digest = createHash("sha256").update(bytes).digest("hex")
     if (digest !== metadata.sha256)
       return yield* Effect.fail(
