@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { createKiloProxyFetch } from "@opencode/core/kilo-proxy"
-import { normalizeProxy, parseProxyJson, parseProxyText } from "@opencode/core/kilo-proxy-sources"
+import { createKiloProxyFetch, proxyHeaderTimeoutMsForBody } from "@opencode/core/kilo-proxy"
+import {
+  expandConfiguredProxies,
+  loadConfiguredCandidates,
+  normalizeConfiguredProxy,
+  normalizeProxy,
+  parseProxyJson,
+  parseProxyText,
+} from "@opencode/core/kilo-proxy-sources"
 
 const direct = "https://api.kilo.ai/api/gateway/chat/completions"
 const proxy1 = "198.51.100.1:8080"
@@ -108,6 +115,32 @@ describe("Kilo proxy fetch", () => {
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("second proxy")
     expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1), proxyURL(proxy2)])
+  })
+
+  test("returns Kilo's upstream provider rate limit immediately instead of rotating exit IPs", async () => {
+    const upstream = JSON.stringify({
+      error: {
+        message: "Provider returned error",
+        code: 429,
+        metadata: { raw: "prime-intellect/intellect-4:free is temporarily rate-limited upstream." },
+      },
+    })
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return quota429()
+      if (call.proxy === proxyURL(proxy1)) return new Response(upstream, { status: 429 })
+      return status(200, "second proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(429)
+    expect(await response.text()).toBe(upstream)
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
   })
 
   test("keeps using the working proxy for later requests and rotates after it is limited", async () => {
@@ -559,7 +592,7 @@ describe("Kilo proxy fetch", () => {
     expect(saved).toEqual([[proxyURL(proxy1)]])
   })
 
-  test("replaces the Kilo quota signup pitch with actionable guidance", async () => {
+  test("returns a non-retryable proxy error instead of Kilo's quota signup pitch when every proxy fails", async () => {
     const mock = mockFetch((call) =>
       call.proxy === undefined ? quota429() : new Response("proxy dead", { status: 502 }),
     )
@@ -571,12 +604,13 @@ describe("Kilo proxy fetch", () => {
 
     const response = await proxyFetch(direct, { method: "POST", body: "{}" })
 
-    expect(response.status).toBe(429)
+    expect(response.status).toBe(503)
     expect(response.headers.get("x-should-retry")).toBe("false")
-    expect(await response.json()).toMatchObject({
-      error: { code: "PROMOTION_MODEL_LIMIT_REACHED", message: expect.stringContaining("KILO_API_KEY") },
-      message: expect.stringContaining("exhausted"),
-    })
+    const body = await response.text()
+    expect(body).toContain("KILO_PROXY_UNAVAILABLE")
+    expect(body).not.toContain("PROMOTION_MODEL_LIMIT_REACHED")
+    expect(body).not.toContain("KILO_API_KEY")
+    expect(body).not.toContain("quota for this IP")
   })
 
   test("leaves non-quota 429 bodies untouched", async () => {
@@ -607,14 +641,14 @@ describe("Kilo proxy fetch", () => {
     })
 
     const first = await proxyFetch(direct, { method: "POST", body: "{}" })
-    expect(first.status).toBe(429)
+    expect(first.status).toBe(503)
     const afterFirst = validations
 
     const second = await proxyFetch(direct, { method: "POST", body: "{}" })
 
-    expect(second.status).toBe(429)
+    expect(second.status).toBe(503)
     expect(validations).toBe(afterFirst)
-    expect(await second.json()).toMatchObject({ message: expect.stringContaining("KILO_API_KEY") })
+    expect(await second.json()).toMatchObject({ error: { code: "KILO_PROXY_UNAVAILABLE" } })
   })
 
   test("does not call direct again while it is cooling after all proxies fail", async () => {
@@ -721,7 +755,7 @@ describe("Kilo proxy fetch", () => {
   test("cools a quota-limited proxy for a full window before revalidating it", async () => {
     let time = 0
     let validations = 0
-    const mock = mockFetch((call) => (call.proxy === undefined ? status(429, "direct limit") : quota429()))
+    const mock = mockFetch(() => quota429())
     const proxyFetch = createKiloProxyFetch({
       fetch: mock.fetch,
       loadCandidates: async () => [proxy1],
@@ -733,18 +767,101 @@ describe("Kilo proxy fetch", () => {
     })
 
     const first = await proxyFetch(direct, { method: "POST", body: "{}" })
-    expect(first.status).toBe(429)
+    expect(first.status).toBe(503)
     expect(validations).toBe(1)
 
     time += 15 * 60_000
     const middle = await proxyFetch(direct, { method: "POST", body: "{}" })
-    expect(middle.status).toBe(429)
+    expect(middle.status).toBe(503)
     expect(validations).toBe(1)
 
     time += 16 * 60_000
     const last = await proxyFetch(direct, { method: "POST", body: "{}" })
-    expect(last.status).toBe(429)
+    expect(last.status).toBe(503)
     expect(validations).toBe(2)
+  })
+
+  test("scales the proxy header timeout with the request body size", () => {
+    expect(proxyHeaderTimeoutMsForBody(10_000, 0)).toBe(10_000)
+    expect(proxyHeaderTimeoutMsForBody(10_000, 64 * 1024)).toBe(11_000)
+    expect(proxyHeaderTimeoutMsForBody(10_000, 2_200_000)).toBeGreaterThan(40_000)
+    expect(proxyHeaderTimeoutMsForBody(10_000, 100_000_000)).toBe(180_000)
+    expect(proxyHeaderTimeoutMsForBody(30, 1024, 1024, 500)).toBe(500)
+  })
+
+  test("waits for response headers longer when uploading a large request body", async () => {
+    const mock = mockFetch(async (call) => {
+      if (call.proxy === undefined) return quota429()
+      await Bun.sleep(60)
+      return status(200, "large via proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+      proxyHeaderTimeoutMs: 30,
+      proxyUploadBytesPerSecond: 1024 * 1024,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "x".repeat(512 * 1024) })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("large via proxy")
+  })
+
+  test("tries configured priority proxies before the public pool without validating them", async () => {
+    const tor1 = "http://kilo-a:pw@127.0.0.1:19052"
+    const tor2 = "http://kilo-b:pw@127.0.0.1:19052"
+    const validated: string[] = []
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return quota429()
+      if (call.proxy === tor1) return status(429, "circuit limited")
+      if (call.proxy === tor2) return status(200, "via tor")
+      return status(500, "unexpected proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadPriority: async () => [tor1, tor2],
+      loadCandidates: async () => {
+        throw new Error("public pool must not load while configured proxies work")
+      },
+      validate: async (proxy) => {
+        validated.push(proxy)
+        return true
+      },
+      saveCache: async () => {
+        throw new Error("configured proxies must not be written to the public cache")
+      },
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("via tor")
+    expect(validated).toEqual([])
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, tor1, tor2])
+  })
+
+  test("falls back to the public pool when every configured proxy fails", async () => {
+    const tor1 = "http://kilo-a:pw@127.0.0.1:19052"
+    const tor2 = "http://kilo-b:pw@127.0.0.1:19052"
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return quota429()
+      if (call.proxy === tor1 || call.proxy === tor2) throw new Error("tor circuit failed")
+      return status(200, "public fallback")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadPriority: async () => [tor1, tor2],
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("public fallback")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, tor1, tor2, proxyURL(proxy1)])
   })
 })
 
@@ -786,5 +903,27 @@ describe("Kilo proxy list parsing", () => {
     ).toEqual(["http://198.51.100.2:3128", "http://198.51.100.1:8080"])
 
     expect(parseProxyJson("{", "monosans")).toEqual([])
+  })
+
+  test("expands configured proxy templates with rotation nonces and accepts loopback credentials", () => {
+    const nonces = ["one", "two"]
+    let index = 0
+    expect(
+      expandConfiguredProxies(
+        "http://kilo-{nonce}:pw@127.0.0.1:19052",
+        () => nonces[index++]!,
+        2,
+      ),
+    ).toEqual(["http://kilo-one:pw@127.0.0.1:19052", "http://kilo-two:pw@127.0.0.1:19052"])
+    expect(normalizeConfiguredProxy("http://user:pass@127.0.0.1:19052/")).toBe("http://user:pass@127.0.0.1:19052")
+    expect(normalizeConfiguredProxy("http://127.0.0.1:19052/path")).toBeUndefined()
+    expect(normalizeConfiguredProxy("socks5://127.0.0.1:1080")).toBeUndefined()
+    expect(expandConfiguredProxies("http://127.0.0.1:19052, socks5://127.0.0.1:1080")).toEqual([
+      "http://127.0.0.1:19052",
+    ])
+    expect(loadConfiguredCandidates({ KILO_PROXY_URLS: "http://127.0.0.1:19052" })).toEqual([
+      "http://127.0.0.1:19052",
+    ])
+    expect(loadConfiguredCandidates({})).toEqual([])
   })
 })

@@ -1,7 +1,13 @@
 import path from "path"
 import { Global } from "@opencode/util/global"
 import { isRecord } from "@opencode/util/record"
-import { KILO_PROXY_USER_AGENT, loadDefaultCandidates, normalizeProxy } from "./kilo-proxy-sources.js"
+import {
+  KILO_PROXY_USER_AGENT,
+  loadConfiguredCandidates,
+  loadDefaultCandidates,
+  normalizeConfiguredProxy,
+  normalizeProxy,
+} from "./kilo-proxy-sources.js"
 
 export const KILO_BASE_URL = "https://api.kilo.ai/api/gateway"
 const KILO_CHAT_URL = `${KILO_BASE_URL}/chat/completions`
@@ -24,6 +30,9 @@ const VALIDATION_BATCH_SIZE = 128
 const VALIDATION_TIMEOUT_MS = 7_000
 const CACHE_LOAD_TIMEOUT_MS = 500
 const PROXY_HEADER_TIMEOUT_MS = 10_000
+const PROXY_UPLOAD_BYTES_PER_SECOND = 64 * 1024
+const PRIORITY_PROXY_UPLOAD_BYTES_PER_SECOND = 32 * 1024
+const MAX_PROXY_HEADER_TIMEOUT_MS = 180_000
 const DEFAULT_MAX_PROXY_ATTEMPTS = 8
 // Limits and gateway/proxy errors rotate immediately instead of surfacing after a retry delay.
 const FAILOVER_STATUSES = new Set([403, 407, 408, 425, 429])
@@ -35,9 +44,12 @@ const KILO_VALIDATION_PROBE = JSON.stringify({
   max_tokens: 1,
   stream: false,
 })
-const KILO_QUOTA_TEXT = /PROMOTION_MODEL_LIMIT_REACHED|Sign up for free to continue/i
-const KILO_QUOTA_HELP =
-  "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly). Wait for the next window, set KILO_API_KEY for a per-account quota, or choose a non-Kilo model."
+const KILO_QUOTA_TEXT = /PROMOTION_MODEL_LIMIT_REACHED|Sign up for free to continue|free-tier quota for this IP is exhausted/i
+// Kilo's upstream model provider throttling is not tied to the exit IP, so rotating proxies cannot fix it.
+const UPSTREAM_RATE_LIMIT_TEXT = /temporarily rate-limited upstream|"message"\s*:\s*"Provider returned error"/i
+const KILO_PROXY_UNAVAILABLE_CODE = "KILO_PROXY_UNAVAILABLE"
+const KILO_PROXY_UNAVAILABLE_MESSAGE =
+  "Kilo could not be reached through the direct connection or any proxy. Try again shortly or choose a non-Kilo model."
 
 type FetchInput = Parameters<typeof fetch>[0]
 
@@ -51,6 +63,12 @@ export interface KiloProxyOptions {
   readonly now?: () => number
   readonly maxProxyAttempts?: number
   readonly proxyHeaderTimeoutMs?: number
+  /** Upload throughput assumed when extending the header timeout for large request bodies. */
+  readonly proxyUploadBytesPerSecond?: number
+  /** Upper bound for the adaptive proxy header timeout. */
+  readonly maxProxyHeaderTimeoutMs?: number
+  /** Operator-configured proxies tried before cached/public discovery; defaults to `KILO_PROXY_URLS`. */
+  readonly loadPriority?: () => readonly string[] | Promise<readonly string[]>
   /** Direct cooldown after a gateway error or transport failure. */
   readonly directCooldownMs?: number
   /** Direct cooldown after any 429 limit response. */
@@ -140,42 +158,88 @@ async function validateProxy(
   }
 }
 
-/**
- * Kilo answers anonymous quota exhaustion with a signup pitch and no retry window. Rebuild such a 429's body
- * with actionable guidance while keeping its status and headers (including `x-should-retry`) intact, so the
- * session shows what to do instead of Kilo's marketing copy.
- */
-async function settleQuota429(response: Response): Promise<Response> {
+const BODY_CHECK_TIMEOUT_MS = 500
+const BODY_CHECK_MAX_BYTES = 64 * 1024
+
+/** Reads a bounded prefix of a cloned body so a stalled error stream cannot block failover. */
+async function readResponsePrefix(response: Response): Promise<string> {
+  const reader = response.clone().body?.getReader()
+  if (!reader) return ""
+  const decoder = new TextDecoder()
+  let text = ""
+  const reading = (async () => {
+    try {
+      while (text.length < BODY_CHECK_MAX_BYTES) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) text += decoder.decode(value, { stream: true })
+      }
+    } catch {}
+  })()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = await new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      void reader.cancel().catch(() => {})
+      resolve(true)
+    }, BODY_CHECK_TIMEOUT_MS)
+    void reading.then(() => resolve(false))
+  })
+  if (timer !== undefined) clearTimeout(timer)
+  if (timedOut) return ""
+  void reader.cancel().catch(() => {})
+  return text
+}
+
+async function bodyMatches(response: Response, pattern: RegExp): Promise<boolean> {
+  return pattern.test(await readResponsePrefix(response))
+}
+
+async function isQuota429(response: Response): Promise<boolean> {
+  if (response.status !== 429) return false
   // Read a clone so a non-quota 429 keeps its original body intact for the caller.
-  const text = await response.clone().text().catch(() => "")
-  if (!KILO_QUOTA_TEXT.test(text)) return response
-  let body = text
-  try {
-    const data: unknown = JSON.parse(text)
-    if (isRecord(data)) {
-      body = JSON.stringify({
-        ...data,
-        ...(isRecord(data.error) ? { error: { ...data.error, message: KILO_QUOTA_HELP } } : {}),
-        message: KILO_QUOTA_HELP,
-      })
-    }
-  } catch {}
-  return new Response(body, { status: response.status, headers: response.headers })
+  return bodyMatches(response, KILO_QUOTA_TEXT)
+}
+
+async function isUpstreamRateLimit429(response: Response): Promise<boolean> {
+  if (response.status !== 429) return false
+  return bodyMatches(response, UPSTREAM_RATE_LIMIT_TEXT)
 }
 
 function isFailoverStatus(status: number) {
   return status >= 500 || FAILOVER_STATUSES.has(status)
 }
 
-function quotaFallbackResponse() {
+function proxyUnavailableResponse() {
   const body = JSON.stringify({
-    error: { code: "PROMOTION_MODEL_LIMIT_REACHED", message: KILO_QUOTA_HELP },
-    message: KILO_QUOTA_HELP,
+    error: { code: KILO_PROXY_UNAVAILABLE_CODE, message: KILO_PROXY_UNAVAILABLE_MESSAGE },
+    message: KILO_PROXY_UNAVAILABLE_MESSAGE,
   })
   return new Response(body, {
-    status: 429,
+    status: 503,
     headers: { "content-type": "application/json", "x-should-retry": "false" },
   })
+}
+
+/** Large requests spend longer uploading through a proxy, so the header wait grows with the body instead of aborting healthy slow links. */
+export function proxyHeaderTimeoutMsForBody(
+  baseMs: number,
+  bodyBytes: number,
+  uploadBytesPerSecond = PROXY_UPLOAD_BYTES_PER_SECOND,
+  maxMs = MAX_PROXY_HEADER_TIMEOUT_MS,
+): number {
+  const cap = Math.max(baseMs, maxMs)
+  if (bodyBytes <= 0 || uploadBytesPerSecond <= 0) return Math.min(baseMs, cap)
+  const transferMs = Math.ceil((bodyBytes / uploadBytesPerSecond) * 1000)
+  return Math.min(baseMs + transferMs, cap)
+}
+
+function bodyByteLength(body: unknown): number {
+  if (typeof body === "string") return Buffer.byteLength(body)
+  if (body instanceof ArrayBuffer) return body.byteLength
+  if (ArrayBuffer.isView(body)) return body.byteLength
+  if (typeof Blob !== "undefined" && body instanceof Blob) return body.size
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return Buffer.byteLength(body.toString())
+  return 0
 }
 
 /** Loads remembered working proxies from the global cache directory; returns [] when absent or unreadable. */
@@ -238,6 +302,9 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   const now = options.now ?? Date.now
   const maxProxyAttempts = options.maxProxyAttempts ?? DEFAULT_MAX_PROXY_ATTEMPTS
   const proxyHeaderTimeoutMs = options.proxyHeaderTimeoutMs ?? PROXY_HEADER_TIMEOUT_MS
+  const proxyUploadBytesPerSecond = options.proxyUploadBytesPerSecond ?? PROXY_UPLOAD_BYTES_PER_SECOND
+  const maxProxyHeaderTimeoutMs = options.maxProxyHeaderTimeoutMs ?? MAX_PROXY_HEADER_TIMEOUT_MS
+  const loadPriority = options.loadPriority ?? (() => [])
   const directCooldownMs = options.directCooldownMs ?? DIRECT_COOLDOWN_MS
   const quotaDirectCooldownMs = options.quotaDirectCooldownMs ?? QUOTA_DIRECT_COOLDOWN_MS
   const proxyQuotaCooldownMs = options.proxyQuotaCooldownMs ?? PROXY_QUOTA_COOLDOWN_MS
@@ -258,6 +325,9 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   let goodProxies: string[] = []
   const cachedCandidates: string[] = []
   let cacheSeeded = false
+  let priorityPool: string[] = []
+  let priorityLoaded = false
+  let priorityLoading: Promise<void> | undefined
   let acquireTail: Promise<unknown> = Promise.resolve()
 
   const isCooling = (proxy: string) => (cooldowns.get(proxy) ?? 0) > now()
@@ -296,6 +366,8 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       healthyAt.delete(proxy)
     }
     if (!saveCache) return
+    // Only public-style proxies belong in the disk cache; configured proxies (e.g. local Tor) are ephemeral.
+    if (normalizeProxy(proxy) === undefined) return
     const extras = healthy.filter((item) => !isCooling(item) && now() - (healthyAt.get(item) ?? 0) <= HEALTHY_TTL_MS)
     const next: string[] = []
     for (const item of [proxy, ...extras, ...goodProxies]) {
@@ -390,6 +462,41 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       }
     })
 
+  const ensurePriority = async (): Promise<void> => {
+    if (priorityLoaded) return
+    if (!priorityLoading) {
+      priorityLoading = (async () => {
+        try {
+          const loaded = (await withTimeout(Promise.resolve(loadPriority()), CACHE_LOAD_TIMEOUT_MS)) ?? []
+          const seen = new Set<string>()
+          const next: string[] = []
+          for (const entry of loaded) {
+            const proxy = normalizeConfiguredProxy(entry)
+            if (!proxy || seen.has(proxy)) continue
+            seen.add(proxy)
+            next.push(proxy)
+          }
+          priorityPool = next
+        } catch {
+          priorityPool = []
+        } finally {
+          priorityLoaded = true
+        }
+      })().finally(() => {
+        priorityLoading = undefined
+      })
+    }
+    await priorityLoading
+  }
+
+  const takePriority = (exclude: ReadonlySet<string>) => {
+    for (const proxy of priorityPool) {
+      if (exclude.has(proxy) || isCooling(proxy)) continue
+      return proxy
+    }
+    return undefined
+  }
+
   const acquireProxyLocked = async (
     exclude: ReadonlySet<string>,
     signal?: AbortSignal,
@@ -397,6 +504,9 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     if (currentProxy !== undefined && !exclude.has(currentProxy) && !isCooling(currentProxy)) {
       return currentProxy
     }
+    await ensurePriority()
+    const configured = takePriority(exclude)
+    if (configured) return configured
     if (loadCache && !cacheSeeded) {
       cacheSeeded = true
       try {
@@ -556,13 +666,25 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   const directAttempt = (input: FetchInput, request: BunFetchRequestInit) =>
     baseFetch(attemptInput(input, request), request)
 
-  const proxyAttempt = async (input: FetchInput, request: BunFetchRequestInit, proxy: string) => {
+  const proxyAttempt = async (
+    input: FetchInput,
+    request: BunFetchRequestInit,
+    proxy: string,
+    bodyBytes: number,
+    uploadBytesPerSecond: number,
+  ) => {
     const controller = new AbortController()
     const callerSignal = request.signal ?? undefined
     const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal
+    const timeoutMs = proxyHeaderTimeoutMsForBody(
+      proxyHeaderTimeoutMs,
+      bodyBytes,
+      uploadBytesPerSecond,
+      maxProxyHeaderTimeoutMs,
+    )
     const timer = setTimeout(
       () => controller.abort(new Error(`Kilo proxy ${proxy} timed out waiting for response headers`)),
-      proxyHeaderTimeoutMs,
+      timeoutMs,
     )
     try {
       return await baseFetch(attemptInput(input, request), { ...request, proxy, signal })
@@ -573,6 +695,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
 
   const proxyFetch = async (input: FetchInput, init?: BunFetchRequestInit): Promise<Response> => {
     const request = await prepareRequest(input, init)
+    const bodyBytes = bodyByteLength(request.body)
     const signal = request.signal ?? undefined
     throwIfAborted(signal)
 
@@ -583,8 +706,13 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       try {
         const response = await directAttempt(input, request)
         if (!isFailoverStatus(response.status)) return response
-        directCooldownQuota = response.status === 429
-        directCooldownUntil = now() + (directCooldownQuota ? quotaDirectCooldownMs : directCooldownMs)
+        if (response.status === 429) {
+          directCooldownQuota = await isQuota429(response)
+          directCooldownUntil = now() + (directCooldownQuota ? quotaDirectCooldownMs : directCooldownMs)
+        } else {
+          directCooldownQuota = false
+          directCooldownUntil = now() + directCooldownMs
+        }
         directResponse = response
       } catch (error) {
         if (signal?.aborted) throw abortReason(signal)
@@ -608,7 +736,10 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       currentProxy = proxy
       let response: Response
       try {
-        response = await proxyAttempt(input, request, proxy)
+        const uploadBytesPerSecond = priorityPool.includes(proxy)
+          ? PRIORITY_PROXY_UPLOAD_BYTES_PER_SECOND
+          : proxyUploadBytesPerSecond
+        response = await proxyAttempt(input, request, proxy, bodyBytes, uploadBytesPerSecond)
       } catch (error) {
         if (signal?.aborted) {
           await discard(directResponse)
@@ -623,6 +754,11 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         await discard(response)
         await discard(directResponse)
         throw abortReason(signal)
+      }
+      if (response.status === 429 && (await isUpstreamRateLimit429(response))) {
+        succeedProxy(proxy)
+        await discard(directResponse)
+        return response
       }
       if (isFailoverStatus(response.status)) {
         await discard(response)
@@ -640,22 +776,30 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       throw abortReason(signal)
     }
     if (directResponse) {
-      return directResponse.status === 429 ? settleQuota429(directResponse) : directResponse
+      if (await isQuota429(directResponse)) {
+        await discard(directResponse)
+        return proxyUnavailableResponse()
+      }
+      return directResponse
     }
     if (!skipDirect) {
       if (directError !== undefined) throw directError
       throw lastError ?? new Error("Kilo request failed")
     }
     if (now() < directCooldownUntil) {
-      if (directCooldownQuota) return quotaFallbackResponse()
+      if (directCooldownQuota) return proxyUnavailableResponse()
       throw lastError ?? new Error("Kilo request failed")
     }
     try {
       const response = await directAttempt(input, request)
       if (response.status === 429) {
-        directCooldownQuota = true
-        directCooldownUntil = now() + quotaDirectCooldownMs
-        return settleQuota429(response)
+        directCooldownQuota = await isQuota429(response)
+        directCooldownUntil = now() + (directCooldownQuota ? quotaDirectCooldownMs : directCooldownMs)
+        if (directCooldownQuota) {
+          await discard(response)
+          return proxyUnavailableResponse()
+        }
+        return response
       }
       if (isFailoverStatus(response.status)) {
         directCooldownQuota = false
@@ -675,5 +819,9 @@ let shared: typeof globalThis.fetch | undefined
 
 /** Process-wide Kilo proxy fetch, so proxy health, cooldowns and the working-proxy cache survive model resolutions. */
 export function kiloProxyFetch(): typeof globalThis.fetch {
-  return (shared ??= createKiloProxyFetch({ loadCache: loadProxyCache, saveCache: saveProxyCache }))
+  return (shared ??= createKiloProxyFetch({
+    loadCache: loadProxyCache,
+    saveCache: saveProxyCache,
+    loadPriority: () => loadConfiguredCandidates(),
+  }))
 }
