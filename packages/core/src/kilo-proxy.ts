@@ -1,13 +1,7 @@
 import path from "path"
 import { Global } from "@opencode/util/global"
 import { isRecord } from "@opencode/util/record"
-import {
-  KILO_PROXY_USER_AGENT,
-  loadConfiguredCandidates,
-  loadDefaultCandidates,
-  normalizeConfiguredProxy,
-  normalizeProxy,
-} from "./kilo-proxy-sources.js"
+import { KILO_PROXY_USER_AGENT, loadDefaultCandidates, normalizeProxy } from "./kilo-proxy-sources.js"
 
 export const KILO_BASE_URL = "https://api.kilo.ai/api/gateway"
 const KILO_CHAT_URL = `${KILO_BASE_URL}/chat/completions`
@@ -31,7 +25,6 @@ const VALIDATION_TIMEOUT_MS = 7_000
 const CACHE_LOAD_TIMEOUT_MS = 500
 const PROXY_HEADER_TIMEOUT_MS = 10_000
 const PROXY_UPLOAD_BYTES_PER_SECOND = 64 * 1024
-const PRIORITY_PROXY_UPLOAD_BYTES_PER_SECOND = 32 * 1024
 const MAX_PROXY_HEADER_TIMEOUT_MS = 180_000
 const DEFAULT_MAX_PROXY_ATTEMPTS = 8
 // Limits and gateway/proxy errors rotate immediately instead of surfacing after a retry delay.
@@ -67,8 +60,6 @@ export interface KiloProxyOptions {
   readonly proxyUploadBytesPerSecond?: number
   /** Upper bound for the adaptive proxy header timeout. */
   readonly maxProxyHeaderTimeoutMs?: number
-  /** Operator-configured proxies tried before cached/public discovery; defaults to `KILO_PROXY_URLS`. */
-  readonly loadPriority?: () => readonly string[] | Promise<readonly string[]>
   /** Direct cooldown after a gateway error or transport failure. */
   readonly directCooldownMs?: number
   /** Direct cooldown after any 429 limit response. */
@@ -304,7 +295,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   const proxyHeaderTimeoutMs = options.proxyHeaderTimeoutMs ?? PROXY_HEADER_TIMEOUT_MS
   const proxyUploadBytesPerSecond = options.proxyUploadBytesPerSecond ?? PROXY_UPLOAD_BYTES_PER_SECOND
   const maxProxyHeaderTimeoutMs = options.maxProxyHeaderTimeoutMs ?? MAX_PROXY_HEADER_TIMEOUT_MS
-  const loadPriority = options.loadPriority ?? (() => [])
   const directCooldownMs = options.directCooldownMs ?? DIRECT_COOLDOWN_MS
   const quotaDirectCooldownMs = options.quotaDirectCooldownMs ?? QUOTA_DIRECT_COOLDOWN_MS
   const proxyQuotaCooldownMs = options.proxyQuotaCooldownMs ?? PROXY_QUOTA_COOLDOWN_MS
@@ -325,9 +315,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   let goodProxies: string[] = []
   const cachedCandidates: string[] = []
   let cacheSeeded = false
-  let priorityPool: string[] = []
-  let priorityLoaded = false
-  let priorityLoading: Promise<void> | undefined
   let acquireTail: Promise<unknown> = Promise.resolve()
 
   const isCooling = (proxy: string) => (cooldowns.get(proxy) ?? 0) > now()
@@ -366,8 +353,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       healthyAt.delete(proxy)
     }
     if (!saveCache) return
-    // Only public-style proxies belong in the disk cache; configured proxies (e.g. local Tor) are ephemeral.
-    if (normalizeProxy(proxy) === undefined) return
     const extras = healthy.filter((item) => !isCooling(item) && now() - (healthyAt.get(item) ?? 0) <= HEALTHY_TTL_MS)
     const next: string[] = []
     for (const item of [proxy, ...extras, ...goodProxies]) {
@@ -462,41 +447,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       }
     })
 
-  const ensurePriority = async (): Promise<void> => {
-    if (priorityLoaded) return
-    if (!priorityLoading) {
-      priorityLoading = (async () => {
-        try {
-          const loaded = (await withTimeout(Promise.resolve(loadPriority()), CACHE_LOAD_TIMEOUT_MS)) ?? []
-          const seen = new Set<string>()
-          const next: string[] = []
-          for (const entry of loaded) {
-            const proxy = normalizeConfiguredProxy(entry)
-            if (!proxy || seen.has(proxy)) continue
-            seen.add(proxy)
-            next.push(proxy)
-          }
-          priorityPool = next
-        } catch {
-          priorityPool = []
-        } finally {
-          priorityLoaded = true
-        }
-      })().finally(() => {
-        priorityLoading = undefined
-      })
-    }
-    await priorityLoading
-  }
-
-  const takePriority = (exclude: ReadonlySet<string>) => {
-    for (const proxy of priorityPool) {
-      if (exclude.has(proxy) || isCooling(proxy)) continue
-      return proxy
-    }
-    return undefined
-  }
-
   const acquireProxyLocked = async (
     exclude: ReadonlySet<string>,
     signal?: AbortSignal,
@@ -504,9 +454,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     if (currentProxy !== undefined && !exclude.has(currentProxy) && !isCooling(currentProxy)) {
       return currentProxy
     }
-    await ensurePriority()
-    const configured = takePriority(exclude)
-    if (configured) return configured
     if (loadCache && !cacheSeeded) {
       cacheSeeded = true
       try {
@@ -671,7 +618,6 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     request: BunFetchRequestInit,
     proxy: string,
     bodyBytes: number,
-    uploadBytesPerSecond: number,
   ) => {
     const controller = new AbortController()
     const callerSignal = request.signal ?? undefined
@@ -679,7 +625,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     const timeoutMs = proxyHeaderTimeoutMsForBody(
       proxyHeaderTimeoutMs,
       bodyBytes,
-      uploadBytesPerSecond,
+      proxyUploadBytesPerSecond,
       maxProxyHeaderTimeoutMs,
     )
     const timer = setTimeout(
@@ -736,10 +682,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       currentProxy = proxy
       let response: Response
       try {
-        const uploadBytesPerSecond = priorityPool.includes(proxy)
-          ? PRIORITY_PROXY_UPLOAD_BYTES_PER_SECOND
-          : proxyUploadBytesPerSecond
-        response = await proxyAttempt(input, request, proxy, bodyBytes, uploadBytesPerSecond)
+        response = await proxyAttempt(input, request, proxy, bodyBytes)
       } catch (error) {
         if (signal?.aborted) {
           await discard(directResponse)
@@ -822,6 +765,5 @@ export function kiloProxyFetch(): typeof globalThis.fetch {
   return (shared ??= createKiloProxyFetch({
     loadCache: loadProxyCache,
     saveCache: saveProxyCache,
-    loadPriority: () => loadConfiguredCandidates(),
   }))
 }

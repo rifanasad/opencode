@@ -9,10 +9,7 @@ export interface ProxySource {
 
 const SOURCE_TIMEOUT_MS = 10_000
 const SOURCE_CACHE_MS = 10 * 60_000
-const CONFIGURED_PROXY_FANOUT = 8
-const CONFIGURED_PROXY_NONCE = "{nonce}"
 export const KILO_PROXY_USER_AGENT = "opencode-kilo-proxy/1.0"
-export const KILO_PROXY_URLS_ENV = "KILO_PROXY_URLS"
 
 export const KILO_PROXY_SOURCES: readonly ProxySource[] = [
   {
@@ -84,61 +81,6 @@ export function normalizeProxy(value: string): string | undefined {
   const port = Number(portText)
   if (port < 1 || port > 65535) return undefined
   return `${scheme}://${host}:${port}`
-}
-
-function randomNonce() {
-  return crypto.randomUUID().replace(/-/g, "").slice(0, 16)
-}
-
-/**
- * Accepts an operator-configured proxy URL, allowing loopback hosts, credentials and `{nonce}` rotation tokens
- * that the public-list `normalizeProxy` deliberately rejects.
- */
-export function normalizeConfiguredProxy(value: string): string | undefined {
-  const raw = value.trim()
-  if (raw.length === 0 || raw.length > 512 || /[\s\u0000-\u001f]/.test(raw)) return undefined
-  let url: URL
-  try {
-    url = new URL(raw)
-  } catch {
-    return undefined
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return undefined
-  if (!url.hostname) return undefined
-  if ((url.pathname !== "/" && url.pathname !== "") || url.search || url.hash) return undefined
-  const auth = url.username ? `${url.username}${url.password ? `:${url.password}` : ""}@` : ""
-  return `${url.protocol}//${auth}${url.host}`
-}
-
-/** Expands `{nonce}` tokens into distinct proxy URLs so one local entry can rotate across separate circuits. */
-export function expandConfiguredProxies(
-  raw: string,
-  nonce: () => string = randomNonce,
-  fanout = CONFIGURED_PROXY_FANOUT,
-): string[] {
-  const seen = new Set<string>()
-  const proxies: string[] = []
-  for (const entry of raw.split(/[,\n]/)) {
-    const trimmed = entry.trim()
-    if (trimmed.length === 0) continue
-    const values = trimmed.includes(CONFIGURED_PROXY_NONCE)
-      ? Array.from({ length: fanout }, () => trimmed.replaceAll(CONFIGURED_PROXY_NONCE, nonce()))
-      : [trimmed]
-    for (const value of values) {
-      const proxy = normalizeConfiguredProxy(value)
-      if (!proxy || seen.has(proxy)) continue
-      seen.add(proxy)
-      proxies.push(proxy)
-    }
-  }
-  return proxies
-}
-
-/** Operator-configured proxies from `KILO_PROXY_URLS`, tried before the public pool without validation. */
-export function loadConfiguredCandidates(env: Record<string, string | undefined> = process.env): string[] {
-  const raw = env[KILO_PROXY_URLS_ENV]
-  if (!raw) return []
-  return expandConfiguredProxies(raw)
 }
 
 export function parseProxyText(text: string): string[] {

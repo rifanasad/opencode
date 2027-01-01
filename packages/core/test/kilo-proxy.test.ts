@@ -1,13 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { createKiloProxyFetch, proxyHeaderTimeoutMsForBody } from "@opencode/core/kilo-proxy"
-import {
-  expandConfiguredProxies,
-  loadConfiguredCandidates,
-  normalizeConfiguredProxy,
-  normalizeProxy,
-  parseProxyJson,
-  parseProxyText,
-} from "@opencode/core/kilo-proxy-sources"
+import { normalizeProxy, parseProxyJson, parseProxyText } from "@opencode/core/kilo-proxy-sources"
 
 const direct = "https://api.kilo.ai/api/gateway/chat/completions"
 const proxy1 = "198.51.100.1:8080"
@@ -809,60 +802,6 @@ describe("Kilo proxy fetch", () => {
     expect(await response.text()).toBe("large via proxy")
   })
 
-  test("tries configured priority proxies before the public pool without validating them", async () => {
-    const tor1 = "http://kilo-a:pw@127.0.0.1:19052"
-    const tor2 = "http://kilo-b:pw@127.0.0.1:19052"
-    const validated: string[] = []
-    const mock = mockFetch((call) => {
-      if (call.proxy === undefined) return quota429()
-      if (call.proxy === tor1) return status(429, "circuit limited")
-      if (call.proxy === tor2) return status(200, "via tor")
-      return status(500, "unexpected proxy")
-    })
-    const proxyFetch = createKiloProxyFetch({
-      fetch: mock.fetch,
-      loadPriority: async () => [tor1, tor2],
-      loadCandidates: async () => {
-        throw new Error("public pool must not load while configured proxies work")
-      },
-      validate: async (proxy) => {
-        validated.push(proxy)
-        return true
-      },
-      saveCache: async () => {
-        throw new Error("configured proxies must not be written to the public cache")
-      },
-    })
-
-    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
-
-    expect(response.status).toBe(200)
-    expect(await response.text()).toBe("via tor")
-    expect(validated).toEqual([])
-    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, tor1, tor2])
-  })
-
-  test("falls back to the public pool when every configured proxy fails", async () => {
-    const tor1 = "http://kilo-a:pw@127.0.0.1:19052"
-    const tor2 = "http://kilo-b:pw@127.0.0.1:19052"
-    const mock = mockFetch((call) => {
-      if (call.proxy === undefined) return quota429()
-      if (call.proxy === tor1 || call.proxy === tor2) throw new Error("tor circuit failed")
-      return status(200, "public fallback")
-    })
-    const proxyFetch = createKiloProxyFetch({
-      fetch: mock.fetch,
-      loadPriority: async () => [tor1, tor2],
-      loadCandidates: async () => [proxy1],
-      validate: async () => true,
-    })
-
-    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
-
-    expect(response.status).toBe(200)
-    expect(await response.text()).toBe("public fallback")
-    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, tor1, tor2, proxyURL(proxy1)])
-  })
 })
 
 describe("Kilo proxy list parsing", () => {
@@ -905,25 +844,4 @@ describe("Kilo proxy list parsing", () => {
     expect(parseProxyJson("{", "monosans")).toEqual([])
   })
 
-  test("expands configured proxy templates with rotation nonces and accepts loopback credentials", () => {
-    const nonces = ["one", "two"]
-    let index = 0
-    expect(
-      expandConfiguredProxies(
-        "http://kilo-{nonce}:pw@127.0.0.1:19052",
-        () => nonces[index++]!,
-        2,
-      ),
-    ).toEqual(["http://kilo-one:pw@127.0.0.1:19052", "http://kilo-two:pw@127.0.0.1:19052"])
-    expect(normalizeConfiguredProxy("http://user:pass@127.0.0.1:19052/")).toBe("http://user:pass@127.0.0.1:19052")
-    expect(normalizeConfiguredProxy("http://127.0.0.1:19052/path")).toBeUndefined()
-    expect(normalizeConfiguredProxy("socks5://127.0.0.1:1080")).toBeUndefined()
-    expect(expandConfiguredProxies("http://127.0.0.1:19052, socks5://127.0.0.1:1080")).toEqual([
-      "http://127.0.0.1:19052",
-    ])
-    expect(loadConfiguredCandidates({ KILO_PROXY_URLS: "http://127.0.0.1:19052" })).toEqual([
-      "http://127.0.0.1:19052",
-    ])
-    expect(loadConfiguredCandidates({})).toEqual([])
-  })
 })
