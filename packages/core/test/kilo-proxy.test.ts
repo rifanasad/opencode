@@ -617,6 +617,107 @@ describe("Kilo proxy fetch", () => {
     expect(await second.json()).toMatchObject({ message: expect.stringContaining("KILO_API_KEY") })
   })
 
+  test("does not call direct again while it is cooling after all proxies fail", async () => {
+    let directCalls = 0
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) {
+        directCalls += 1
+        return status(503, "direct down")
+      }
+      throw new Error("proxy dead")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(first.status).toBe(503)
+    expect(directCalls).toBe(1)
+
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" }).catch((error) => error)
+    expect(second).toBeInstanceOf(Error)
+    expect(directCalls).toBe(1)
+  })
+
+  test("falls back to direct when the sticky proxy fails and direct is not cooling", async () => {
+    let time = 0
+    let phase = 0
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) {
+        if (phase === 0) return status(429, "direct limit")
+        return status(200, "direct fallback")
+      }
+      if (phase === 0) {
+        phase = 1
+        return status(200, "via proxy")
+      }
+      return status(429, "proxy limited")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+      now: () => time,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await first.text()).toBe("via proxy")
+    time += 6 * 60_000
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await second.text()).toBe("direct fallback")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([
+      undefined,
+      proxyURL(proxy1),
+      proxyURL(proxy1),
+      undefined,
+    ])
+  })
+
+  test("rotates past a hanging cached proxy to a working fresh proxy", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "direct limit") : status(200, "fresh proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy2],
+      validate: async (proxy) => {
+        if (proxy === proxyURL(proxy1)) return new Promise<boolean>(() => {})
+        return true
+      },
+      loadCache: async () => [proxyURL(proxy1)],
+      saveCache: async () => {},
+    })
+
+    const started = Date.now()
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("fresh proxy")
+    expect(Date.now() - started).toBeLessThan(1000)
+  })
+
+  test("does not wait for a hanging cache load before using the public pool", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(429, "direct limit") : status(200, "fresh proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy2],
+      validate: async () => true,
+      loadCache: () => new Promise(() => {}),
+      saveCache: async () => {},
+    })
+
+    const started = Date.now()
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("fresh proxy")
+    expect(Date.now() - started).toBeLessThan(2000)
+  })
+
   test("cools a quota-limited proxy for a full window before revalidating it", async () => {
     let time = 0
     let validations = 0

@@ -22,6 +22,7 @@ const LOOKUP_BUDGET_MS = 25_000
 const MAX_VALIDATIONS_PER_LOOKUP = 640
 const VALIDATION_BATCH_SIZE = 128
 const VALIDATION_TIMEOUT_MS = 7_000
+const CACHE_LOAD_TIMEOUT_MS = 500
 const PROXY_HEADER_TIMEOUT_MS = 10_000
 const DEFAULT_MAX_PROXY_ATTEMPTS = 8
 // Limits and gateway/proxy errors rotate immediately instead of surfacing after a retry delay.
@@ -76,6 +77,31 @@ async function discard(response: Response | undefined) {
   try {
     await response.body.cancel()
   } catch {}
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(undefined)
+    }, ms)
+    promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
 }
 
 /**
@@ -139,6 +165,17 @@ async function settleQuota429(response: Response): Promise<Response> {
 
 function isFailoverStatus(status: number) {
   return status >= 500 || FAILOVER_STATUSES.has(status)
+}
+
+function quotaFallbackResponse() {
+  const body = JSON.stringify({
+    error: { code: "PROMOTION_MODEL_LIMIT_REACHED", message: KILO_QUOTA_HELP },
+    message: KILO_QUOTA_HELP,
+  })
+  return new Response(body, {
+    status: 429,
+    headers: { "content-type": "application/json", "x-should-retry": "false" },
+  })
 }
 
 /** Loads remembered working proxies from the global cache directory; returns [] when absent or unreadable. */
@@ -209,6 +246,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   const saveCache = options.saveCache
 
   let directCooldownUntil = 0
+  let directCooldownQuota = false
   let exhaustedUntil = 0
   let currentProxy: string | undefined
   const cooldowns = new Map<string, number>()
@@ -306,7 +344,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     return poolRefresh
   }
 
-  const validateBatch = (candidates: readonly string[], signal?: AbortSignal) =>
+  const validateBatch = (candidates: readonly string[], signal: AbortSignal | undefined, timeoutMs: number) =>
     new Promise<string | undefined>((resolve) => {
       if (candidates.length === 0) {
         resolve(undefined)
@@ -318,17 +356,16 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       }
       let settled = false
       let remaining = candidates.length
-      const onAbort = () => {
-        if (settled) return
-        settled = true
-        resolve(undefined)
-      }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const onAbort = () => finish(undefined)
       const finish = (proxy?: string) => {
         if (settled) return
         settled = true
+        if (timer !== undefined) clearTimeout(timer)
         signal?.removeEventListener("abort", onAbort)
         resolve(proxy)
       }
+      timer = setTimeout(() => finish(undefined), Math.max(1, timeoutMs))
       signal?.addEventListener("abort", onAbort, { once: true })
       for (const proxy of candidates) {
         void (async () => {
@@ -363,7 +400,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     if (loadCache && !cacheSeeded) {
       cacheSeeded = true
       try {
-        const remembered = await loadCache()
+        const remembered = (await withTimeout(loadCache(), CACHE_LOAD_TIMEOUT_MS)) ?? []
         goodProxies = [...remembered]
         for (const entry of remembered) {
           const proxy = normalizeProxy(entry)
@@ -374,57 +411,132 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     }
     // A lookup just proved the pool dead; spare the next minutes from proving it again.
     if (now() < exhaustedUntil) return undefined
-    const deadline = now() + LOOKUP_BUDGET_MS
-    let validated = 0
-    let refreshed = false
-    let poolLoad: Promise<boolean> | undefined
-    while (!signal?.aborted && validated < MAX_VALIDATIONS_PER_LOOKUP && now() < deadline) {
-      const ready = takeHealthy(exclude)
-      if (ready) return ready
-      const batch: string[] = []
-      const queued = new Set<string>()
-      const add = (proxy: string) => {
-        if (batch.length >= VALIDATION_BATCH_SIZE) return
-        if (queued.has(proxy) || exclude.has(proxy) || isCooling(proxy) || healthySet.has(proxy)) return
-        queued.add(proxy)
-        batch.push(proxy)
-      }
-      for (const proxy of cachedCandidates) {
-        if (batch.length >= VALIDATION_BATCH_SIZE) break
-        add(proxy)
-      }
-      if (batch.length < VALIDATION_BATCH_SIZE) {
-        if (poolLoad) {
-          await poolLoad
-          poolLoad = undefined
-          if (signal?.aborted) return undefined
-        }
+    const deadlineAt = now() + LOOKUP_BUDGET_MS
+    const deadline = new AbortController()
+    const cancelValidation = new AbortController()
+    const deadlineTimer = setTimeout(() => deadline.abort(), LOOKUP_BUDGET_MS)
+    const onParentAbort = () => deadline.abort()
+    if (signal?.aborted) deadline.abort()
+    else signal?.addEventListener("abort", onParentAbort, { once: true })
+    const poolSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal
+    const validationSignal = signal
+      ? AbortSignal.any([signal, deadline.signal, cancelValidation.signal])
+      : AbortSignal.any([deadline.signal, cancelValidation.signal])
+    const onCleanup = () => {
+      signal?.removeEventListener("abort", onParentAbort)
+      clearTimeout(deadlineTimer)
+      cancelValidation.abort()
+      deadline.abort()
+    }
+    try {
+      if (validationSignal.aborted) return undefined
+      let validated = 0
+      let refreshed = false
+      let poolLoad: Promise<boolean> | undefined
+      const ensurePool = () => {
+        if (poolLoad) return poolLoad
         if (!refreshed && (pool.length === 0 || cursor >= pool.length)) {
           refreshed = true
-          // A filled cache batch validates while the public list loads, so slow sources never delay cached proxies.
-          if (batch.length > 0) {
-            poolLoad = refreshPool(signal)
-          } else {
-            await refreshPool(signal)
-            if (signal?.aborted) return undefined
-          }
+          poolLoad = refreshPool(poolSignal)
+          return poolLoad
         }
-        while (!poolLoad && batch.length < VALIDATION_BATCH_SIZE && cursor < pool.length) {
-          add(pool[cursor++]!)
-        }
+        return Promise.resolve(pool.length > 0)
       }
-      if (batch.length === 0) break
-      validated += batch.length
-      const remaining = deadline - now()
-      if (remaining <= 0) break
-      const budget = AbortSignal.timeout(Math.max(1, Math.ceil(remaining)))
-      const batchSignal = signal ? AbortSignal.any([signal, budget]) : budget
-      const found = await validateBatch(batch, batchSignal)
-      if (signal?.aborted) return undefined
-      if (found) return found
+      const runBatch = (candidates: readonly string[]) => {
+        if (candidates.length === 0) return Promise.resolve<string | undefined>(undefined)
+        const remainingBudget = deadlineAt - now()
+        if (remainingBudget <= 0) return Promise.resolve(undefined)
+        validated += candidates.length
+        return validateBatch(
+          candidates,
+          validationSignal,
+          Math.min(VALIDATION_TIMEOUT_MS, Math.max(1, Math.ceil(remainingBudget))),
+        ).catch(() => undefined)
+      }
+      const waitForWorking = (tasks: readonly Promise<string | undefined>[]) =>
+        new Promise<string | undefined>((resolve) => {
+          if (tasks.length === 0) {
+            resolve(undefined)
+            return
+          }
+          let settled = false
+          let remaining = tasks.length
+          const onDeadline = () => finish(undefined)
+          const finish = (proxy?: string) => {
+            if (settled) return
+            settled = true
+            deadline.signal.removeEventListener("abort", onDeadline)
+            resolve(proxy)
+          }
+          if (deadline.signal.aborted) {
+            finish(undefined)
+            return
+          }
+          deadline.signal.addEventListener("abort", onDeadline, { once: true })
+          for (const task of tasks) {
+            void task.then(
+              (proxy) => {
+                if (proxy) finish(proxy)
+                else if (--remaining === 0) finish(undefined)
+              },
+              () => {
+                if (--remaining === 0) finish(undefined)
+              },
+            )
+          }
+        })
+
+      while (
+        !validationSignal.aborted &&
+        validated < MAX_VALIDATIONS_PER_LOOKUP &&
+        now() < deadlineAt
+      ) {
+        const ready = takeHealthy(exclude)
+        if (ready) return ready
+        const queued = new Set<string>()
+        const cacheBatch: string[] = []
+        const cacheCapacity = Math.min(VALIDATION_BATCH_SIZE, MAX_VALIDATIONS_PER_LOOKUP - validated)
+        for (const proxy of cachedCandidates) {
+          if (cacheBatch.length >= cacheCapacity) break
+          if (queued.has(proxy) || exclude.has(proxy) || isCooling(proxy) || healthySet.has(proxy)) continue
+          queued.add(proxy)
+          cacheBatch.push(proxy)
+        }
+        const cacheTask = runBatch(cacheBatch)
+        const poolPromise = ensurePool()
+        let poolLaunched = false
+        const poolTask = poolPromise
+          .then((ok) => {
+            if (!ok || validationSignal.aborted) return undefined
+            const capacity = Math.min(VALIDATION_BATCH_SIZE, MAX_VALIDATIONS_PER_LOOKUP - validated)
+            if (capacity <= 0) return undefined
+            const poolBatch: string[] = []
+            while (poolBatch.length < capacity && cursor < pool.length) {
+              const proxy = pool[cursor++]!
+              if (queued.has(proxy) || exclude.has(proxy) || isCooling(proxy) || healthySet.has(proxy)) continue
+              queued.add(proxy)
+              poolBatch.push(proxy)
+            }
+            if (poolBatch.length === 0) return undefined
+            poolLaunched = true
+            return runBatch(poolBatch)
+          })
+          .catch(() => undefined)
+        const tasks: Promise<string | undefined>[] = [poolTask]
+        if (cacheBatch.length > 0) tasks.push(cacheTask)
+        const found = await waitForWorking(tasks)
+        if (found) {
+          cancelValidation.abort()
+          return found
+        }
+        if (validationSignal.aborted) return undefined
+        if (cacheBatch.length === 0 && !poolLaunched) break
+      }
+      if (!signal?.aborted) exhaustedUntil = now() + lookupExhaustedTtlMs
+      return takeHealthy(exclude)
+    } finally {
+      onCleanup()
     }
-    if (!signal?.aborted) exhaustedUntil = now() + lookupExhaustedTtlMs
-    return takeHealthy(exclude)
   }
 
   // Discovery validates many candidates over several networks calls; serialize it so a burst of parallel
@@ -471,11 +583,13 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       try {
         const response = await directAttempt(input, request)
         if (!isFailoverStatus(response.status)) return response
-        directCooldownUntil = now() + (response.status === 429 ? quotaDirectCooldownMs : directCooldownMs)
+        directCooldownQuota = response.status === 429
+        directCooldownUntil = now() + (directCooldownQuota ? quotaDirectCooldownMs : directCooldownMs)
         directResponse = response
       } catch (error) {
         if (signal?.aborted) throw abortReason(signal)
         directError = error
+        directCooldownQuota = false
         directCooldownUntil = now() + directCooldownMs
       }
     }
@@ -532,13 +646,21 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       if (directError !== undefined) throw directError
       throw lastError ?? new Error("Kilo request failed")
     }
+    if (now() < directCooldownUntil) {
+      if (directCooldownQuota) return quotaFallbackResponse()
+      throw lastError ?? new Error("Kilo request failed")
+    }
     try {
       const response = await directAttempt(input, request)
       if (response.status === 429) {
+        directCooldownQuota = true
         directCooldownUntil = now() + quotaDirectCooldownMs
         return settleQuota429(response)
       }
-      if (isFailoverStatus(response.status)) directCooldownUntil = now() + directCooldownMs
+      if (isFailoverStatus(response.status)) {
+        directCooldownQuota = false
+        directCooldownUntil = now() + directCooldownMs
+      }
       return response
     } catch (error) {
       if (signal?.aborted) throw abortReason(signal)

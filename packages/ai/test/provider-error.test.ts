@@ -535,6 +535,58 @@ describe("provider error classification", () => {
     ).toEqual(Array(8).fill("QuotaExceeded"))
   })
 
+  test("classifies Kilo anonymous free-tier limits as quota rather than throttling", () => {
+    const live = JSON.stringify({
+      error: {
+        code: "PROMOTION_MODEL_LIMIT_REACHED",
+        message: "Sign up for free to continue and explore 500 other models.",
+      },
+      error_type: "rate_limit_exceeded",
+      message: "Sign up for free to continue and explore 500 other models.",
+    })
+    const rewritten = JSON.stringify({
+      error: {
+        code: "PROMOTION_MODEL_LIMIT_REACHED",
+        message: "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly).",
+      },
+      error_type: "rate_limit_exceeded",
+      message: "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly).",
+    })
+    const textOnly = JSON.stringify({
+      error: {
+        message: "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly).",
+      },
+      error_type: "rate_limit_exceeded",
+    })
+    for (const body of [live, rewritten, textOnly]) {
+      const parsed = JSON.parse(body)
+      const failure = classifyProviderFailure({
+        message: parsed.error.message,
+        status: 429,
+        rawBody: body,
+        http: new HttpContext({
+          url: "https://api.kilo.ai/api/gateway/chat/completions",
+          status: 429,
+          headers: { "x-should-retry": "false" },
+        }),
+      })
+      expect(failure._tag).toBe("QuotaExceeded")
+      expect(failure.isRetryable).toBe(false)
+    }
+    const forced = classifyProviderFailure({
+      message: "Sign up for free to continue and explore 500 other models.",
+      status: 429,
+      rawBody: live,
+      http: new HttpContext({
+        url: "https://api.kilo.ai/api/gateway/chat/completions",
+        status: 429,
+        headers: { "x-should-retry": "true" },
+      }),
+    })
+    expect(forced._tag).toBe("QuotaExceeded")
+    expect(forced.isRetryable).toBe(false)
+  })
+
   test("classifies Z.ai plan and balance limits as quota rather than throttling", () => {
     const zai = (code: string, message: string) => ({ error: { code, message } })
     const cases = [

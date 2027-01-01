@@ -778,6 +778,25 @@ const rateLimited = (retryAfterMs?: number) =>
     reason: new AIError.RateLimit({ message: "Rate limited", retryAfterMs }),
   })
 
+const kiloQuota = () =>
+  new AIError({
+    reason: new AIError.QuotaExceeded({
+      message: "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly).",
+      body: JSON.stringify({
+        error: {
+          code: "PROMOTION_MODEL_LIMIT_REACHED",
+          message: "Sign up for free to continue and explore 500 other models.",
+        },
+        error_type: "rate_limit_exceeded",
+      }),
+      http: new HttpContext({
+        url: "https://api.kilo.ai/api/gateway/chat/completions",
+        status: 429,
+        headers: { "x-should-retry": "false" },
+      }),
+    }),
+  })
+
 const setupOverflowRecovery = Effect.fnUntraced(function* (s: Scenario) {
   yield* s.llm.push(TestLLM.text("Earlier answer", "text-earlier"))
   yield* s.runPrompt("Earlier question ".repeat(700))
@@ -7168,6 +7187,72 @@ describe("SessionRunnerLLM", () => {
         Expected.text("Refused tail"),
       ]),
       Expected.assistant({ finish: "stop" }, [Expected.text("Recovered after tool")]),
+    ])
+  })
+
+  scenario("does not retry a quota failure when a retry hook asks to retry without switching models", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const retries: PluginHooks.Domains["session"]["retry"][] = []
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        retries.push({ ...event, decision: { ...event.decision } })
+        event.decision = { retry: true, delay: 0 }
+      }),
+    )
+    const failure = kiloQuota()
+    yield* s.llm.push(Stream.fail(failure), TestLLM.text("Must not run", "quota-retry-unused"))
+
+    expect(yield* s.runPrompt("Kilo quota").pipe(Effect.flip)).toBe(failure)
+
+    expect(retries).toEqual([
+      expect.objectContaining({
+        sessionID,
+        attempt: 2,
+        decision: { retry: false },
+        error: expect.objectContaining({ type: "provider.quota", status: 429 }),
+      }),
+    ])
+    expect(s.requests).toHaveLength(1)
+    const eventTypes = yield* recordedEventTypes(sessionID)
+    expect(eventTypes).toContain("session.step.failed.1")
+    expect(eventTypes).not.toContain("session.retry.scheduled.1")
+  })
+
+  scenario("retries a quota failure when a retry hook switches the session to another model", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const retries: PluginHooks.Domains["session"]["retry"][] = []
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.gen(function* () {
+        retries.push({ ...event, decision: { ...event.decision } })
+        yield* s.session
+          .switchModel({
+            sessionID,
+            model: { id: ID.make("replacement"), providerID: Provider.ID.make("fake") },
+          })
+          .pipe(Effect.orDie)
+        event.decision = { retry: true, delay: 0 }
+      }),
+    )
+    yield* s.llm.push(Stream.fail(kiloQuota()), TestLLM.text("Recovered on fallback", "quota-fallback-recovered"))
+
+    yield* s.runPrompt("Kilo quota with fallback")
+
+    expect(retries).toEqual([
+      expect.objectContaining({
+        sessionID,
+        attempt: 2,
+        decision: { retry: false },
+        error: expect.objectContaining({ type: "provider.quota", status: 429 }),
+      }),
+    ])
+    expect(s.requests).toHaveLength(2)
+    expect(s.requests[1]?.model).toEqual(replacementModel)
+    const eventTypes = yield* recordedEventTypes(sessionID)
+    expect(eventTypes).toContain("session.retry.scheduled.1")
+    expect(yield* s.context).toMatchObject([
+      { type: "user" },
+      { type: "model-switched" },
+      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered on fallback")]),
     ])
   })
 

@@ -6,6 +6,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/core/provider"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionRunnerRetry } from "@opencode/core/session/runner/retry"
+import { SessionStore } from "@opencode/core/session/store"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { Clock, Duration, Effect } from "effect"
 import { TestClock } from "effect/testing"
@@ -43,6 +44,24 @@ const certificate = new AIError({
 const refusedRateLimit = new AIError({
   reason: new AIError.RateLimit({
     message: "Quota exhausted",
+    http: new HttpContext({
+      url: "https://api.kilo.ai/api/gateway/chat/completions",
+      status: 429,
+      headers: { "x-should-retry": "false" },
+    }),
+  }),
+})
+
+const kiloQuota = new AIError({
+  reason: new AIError.QuotaExceeded({
+    message: "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly).",
+    body: JSON.stringify({
+      error: {
+        code: "PROMOTION_MODEL_LIMIT_REACHED",
+        message: "Sign up for free to continue and explore 500 other models.",
+      },
+      error_type: "rate_limit_exceeded",
+    }),
     http: new HttpContext({
       url: "https://api.kilo.ai/api/gateway/chat/completions",
       status: 429,
@@ -122,6 +141,74 @@ describe("SessionRunnerRetry.policy", () => {
       expect(refusedRateLimit.isRetryable).toBe(false)
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
       expect((yield* policy(input(refusedRateLimit))).retry).toBe(false)
+    }),
+  )
+
+  it.effect("rejects a retry hook override for a non-retryable quota failure without a model switch", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      const decision = yield* policy({
+        ...input(kiloQuota),
+        retry: false,
+        hook: (event) =>
+          Effect.sync(() => {
+            event.decision = { retry: true, delay: 50 }
+          }),
+      })
+      expect(decision).toEqual({ retry: false })
+    }),
+  )
+
+  it.effect("rejects a quota retry hook override when the session model is unchanged", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_retry")
+      const model = input(kiloQuota).model
+      const store = {
+        get: () => Effect.succeed({ id: sessionID, model }),
+      } as unknown as SessionStore.Interface
+      const decision = yield* SessionRunnerRetry.policy(sessionID).pipe(
+        Effect.provideService(SessionStore.Service, store),
+        Effect.flatMap((policy) =>
+          policy({
+            ...input(kiloQuota),
+            retry: false,
+            hook: (event) =>
+              Effect.sync(() => {
+                event.decision = { retry: true, delay: 50 }
+              }),
+          }),
+        ),
+      )
+      expect(decision).toEqual({ retry: false })
+    }),
+  )
+
+  it.effect("accepts a quota retry hook override when the hook switches the session model", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_retry")
+      const original = input(kiloQuota).model
+      let current: Model.Ref | undefined = original
+      const store = {
+        get: () => Effect.succeed({ id: sessionID, model: current }),
+      } as unknown as SessionStore.Interface
+      const decision = yield* SessionRunnerRetry.policy(sessionID).pipe(
+        Effect.provideService(SessionStore.Service, store),
+        Effect.flatMap((policy) =>
+          policy({
+            ...input(kiloQuota),
+            retry: false,
+            hook: (event) =>
+              Effect.sync(() => {
+                current = Model.Ref.make({
+                  id: Model.ID.make("replacement"),
+                  providerID: Provider.ID.make("other"),
+                })
+                event.decision = { retry: true, delay: 50 }
+              }),
+          }),
+        ),
+      )
+      expect(decision).toEqual({ retry: true, attempt: 2, delay: 50 })
     }),
   )
 

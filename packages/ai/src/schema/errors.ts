@@ -63,7 +63,13 @@ export class QuotaExceeded extends Schema.TaggedError<QuotaExceeded>("AI.Error.Q
 }) {
   get isRetryable(): boolean {
     // OpenCode Console's Go-active refusal is fixed by switching models, so a sampled retry hint must not retry it.
-    if (this.body?.includes("FreeLimitGoActiveError")) return false
+    // Kilo's anonymous free-tier quota is likewise deterministic for the current IP and only another proxy helps.
+    if (
+      this.body?.includes("FreeLimitGoActiveError") ||
+      /PROMOTION_MODEL_LIMIT_REACHED|quotas? for this IP is exhausted/i.test(this.body ?? "") ||
+      /free-tier quota for this IP is exhausted/i.test(this.message)
+    )
+      return false
     return retryHint(this.http) ?? false
   }
 }
