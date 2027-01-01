@@ -246,29 +246,152 @@ describe("Kilo proxy fetch", () => {
     expect(await response.text()).toBe("firstsecond")
   })
 
-  test("retries a direct 429 that advertises a short retry window instead of using a proxy", async () => {
-    let directAttempts = 0
-    const mock = mockFetch(() => {
-      directAttempts += 1
-      if (directAttempts === 1) return new Response("limit", { status: 429, headers: { "retry-after": "0" } })
-      return status(200, "recovered")
-    })
+  test("switches to a proxy immediately when direct returns a 429 with a short retry window", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined
+        ? new Response("limit", { status: 429, headers: { "retry-after": "0" } })
+        : status(200, "via proxy"),
+    )
     const proxyFetch = createKiloProxyFetch({
       fetch: mock.fetch,
-      loadCandidates: async () => {
-        throw new Error("proxies must not load when a direct retry recovers")
-      },
-      validate: async () => {
-        throw new Error("proxies must not validate when a direct retry recovers")
-      },
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
     })
 
     const response = await proxyFetch(direct, { method: "POST", body: "{}" })
 
     expect(response.status).toBe(200)
-    expect(await response.text()).toBe("recovered")
-    expect(directAttempts).toBe(2)
-    expect(mock.calls.every((call) => call.proxy === undefined)).toBe(true)
+    expect(await response.text()).toBe("via proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("switches to a proxy immediately when direct returns a gateway error", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(503, "upstream unavailable") : status(200, "via proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("via proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("switches to a proxy immediately when direct returns a 403 gateway rejection", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(403, "blocked") : status(200, "via proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("via proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("rotates to the next proxy when a proxy returns a gateway error", async () => {
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(500, "direct failed")
+      if (call.proxy === proxyURL(proxy1)) return status(503, "proxy upstream failed")
+      return status(200, "second proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("second proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1), proxyURL(proxy2)])
+  })
+
+  test("cancels a limited proxy response without waiting for its body before rotating", async () => {
+    let canceled = false
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return status(429, "direct limit")
+      if (call.proxy === proxyURL(proxy1)) {
+        const body = new ReadableStream<Uint8Array>({
+          pull() {
+            return new Promise<void>(() => {})
+          },
+          cancel() {
+            canceled = true
+          },
+        })
+        return new Response(body, { status: 429 })
+      }
+      return status(200, "second proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1, proxy2],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("second proxy")
+    expect(canceled).toBe(true)
+  })
+
+  test("returns the direct failure without retrying direct after all proxies fail", async () => {
+    let directCalls = 0
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) {
+        directCalls += 1
+        return status(502, "direct gateway failed")
+      }
+      throw new Error("proxy connection refused")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(502)
+    expect(await response.text()).toBe("direct gateway failed")
+    expect(directCalls).toBe(1)
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("uses the working proxy directly after a direct failure cools the direct path", async () => {
+    let first = true
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return first ? status(503, "direct down") : status(200, "direct recovered")
+      if (first) {
+        first = false
+        return status(200, "via proxy")
+      }
+      return status(200, "via proxy again")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+    })
+
+    const firstResponse = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await firstResponse.text()).toBe("via proxy")
+    const secondResponse = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await secondResponse.text()).toBe("via proxy again")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1), proxyURL(proxy1)])
   })
 
   test("falls through to proxies when a direct 429 advertises no retry window", async () => {
@@ -285,6 +408,26 @@ describe("Kilo proxy fetch", () => {
 
     expect(response.status).toBe(200)
     expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1)])
+  })
+
+  test("keeps using the working proxy after the direct cooldown expires", async () => {
+    let time = 0
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? status(503, "direct down") : status(200, "via proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+      now: () => time,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await first.text()).toBe("via proxy")
+    time += 10 * 60_000
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(await second.text()).toBe("via proxy")
+    expect(mock.calls.map((call) => call.proxy)).toEqual([undefined, proxyURL(proxy1), proxyURL(proxy1)])
   })
 
   test("validates remembered cache proxies before loading the public pool", async () => {
