@@ -35,6 +35,20 @@ function mockFetch(handler: (call: Call) => Response | Promise<Response>) {
 
 const status = (code: number, body = "") => new Response(body, { status: code })
 
+const quotaBody = JSON.stringify({
+  error: {
+    code: "PROMOTION_MODEL_LIMIT_REACHED",
+    message: "Sign up for free to continue and explore 500 other models.",
+  },
+  error_type: "rate_limit_exceeded",
+  message: "Sign up for free to continue and explore 500 other models.",
+})
+const quota429 = () =>
+  new Response(quotaBody, {
+    status: 429,
+    headers: { "content-type": "application/json", "x-should-retry": "false" },
+  })
+
 describe("Kilo proxy fetch", () => {
   test("passes direct responses through without loading proxies", async () => {
     const mock = mockFetch(() => status(200, "ok"))
@@ -400,6 +414,93 @@ describe("Kilo proxy fetch", () => {
 
     expect(response.status).toBe(200)
     expect(saved).toEqual([[proxyURL(proxy1)]])
+  })
+
+  test("replaces the Kilo quota signup pitch with actionable guidance", async () => {
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? quota429() : new Response("proxy dead", { status: 502 }),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => false,
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(429)
+    expect(response.headers.get("x-should-retry")).toBe("false")
+    expect(await response.json()).toMatchObject({
+      error: { code: "PROMOTION_MODEL_LIMIT_REACHED", message: expect.stringContaining("KILO_API_KEY") },
+      message: expect.stringContaining("exhausted"),
+    })
+  })
+
+  test("leaves non-quota 429 bodies untouched", async () => {
+    const mock = mockFetch(() => status(429, "temporarily rate-limited upstream"))
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => {
+        throw new Error("no candidates needed")
+      },
+    })
+
+    const response = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(response.status).toBe(429)
+    expect(await response.text()).toBe("temporarily rate-limited upstream")
+  })
+
+  test("fast-fails a later request after an exhausted lookup without revalidating", async () => {
+    let validations = 0
+    const mock = mockFetch((call) => (call.proxy === undefined ? quota429() : status(200, "never used")))
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => {
+        validations += 1
+        return false
+      },
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(first.status).toBe(429)
+    const afterFirst = validations
+
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(second.status).toBe(429)
+    expect(validations).toBe(afterFirst)
+    expect(await second.json()).toMatchObject({ message: expect.stringContaining("KILO_API_KEY") })
+  })
+
+  test("cools a quota-limited proxy for a full window before revalidating it", async () => {
+    let time = 0
+    let validations = 0
+    const mock = mockFetch((call) => (call.proxy === undefined ? status(429, "direct limit") : quota429()))
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => {
+        validations += 1
+        return true
+      },
+      now: () => time,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(first.status).toBe(429)
+    expect(validations).toBe(1)
+
+    time += 15 * 60_000
+    const middle = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(middle.status).toBe(429)
+    expect(validations).toBe(1)
+
+    time += 16 * 60_000
+    const last = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(last.status).toBe(429)
+    expect(validations).toBe(2)
   })
 })
 

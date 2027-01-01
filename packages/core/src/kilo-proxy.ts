@@ -7,10 +7,17 @@ export const KILO_BASE_URL = "https://api.kilo.ai/api/gateway"
 const KILO_CHAT_URL = `${KILO_BASE_URL}/chat/completions`
 
 const DIRECT_COOLDOWN_MS = 60_000
+// Kilo's anonymous quota answers with a signup pitch and no retry window, and the allowance resets hourly.
+// A quota 429 therefore cools the direct path and the limited proxy far longer than a transient throttle.
+const QUOTA_DIRECT_COOLDOWN_MS = 5 * 60_000
+const PROXY_QUOTA_COOLDOWN_MS = 30 * 60_000
 const PROXY_COOLDOWN_MS = 5 * 60_000
 const PROXY_LIMIT_COOLDOWN_MS = 10 * 60_000
 const VALIDATION_FAILURE_COOLDOWN_MS = 10 * 60_000
 const HEALTHY_TTL_MS = 5 * 60_000
+// A lookup that proved the pool dead spares the next few minutes from repeating it, which matters when a
+// team fires parallel Kilo requests through one exhausted IP.
+const LOOKUP_EXHAUSTED_TTL_MS = 3 * 60_000
 // Public proxies are mostly dead or slow, so a lookup validates wide concurrent batches before giving up.
 const LOOKUP_BUDGET_MS = 25_000
 const MAX_VALIDATIONS_PER_LOOKUP = 640
@@ -31,6 +38,9 @@ const KILO_VALIDATION_PROBE = JSON.stringify({
   max_tokens: 1,
   stream: false,
 })
+const KILO_QUOTA_TEXT = /PROMOTION_MODEL_LIMIT_REACHED|Sign up for free to continue/i
+const KILO_QUOTA_HELP =
+  "Kilo free-tier quota for this IP is exhausted (anonymous allowance, shared and reset hourly). Wait for the next window, set KILO_API_KEY for a per-account quota, or choose a non-Kilo model."
 
 type FetchInput = Parameters<typeof fetch>[0]
 
@@ -49,6 +59,12 @@ export interface KiloProxyOptions {
   readonly directRetries?: number
   /** Largest retry window (ms) a direct 429 may advertise and still be retried directly. */
   readonly directRetryMaxWaitMs?: number
+  /** Direct cooldown after a quota-signature 429, which outlasts a transient throttle's. */
+  readonly quotaDirectCooldownMs?: number
+  /** Proxy cooldown when the proxy itself answers with a quota-signature 429. */
+  readonly proxyQuotaCooldownMs?: number
+  /** How long a lookup that found no proxy short-circuits later lookups. */
+  readonly lookupExhaustedTtlMs?: number
   /** Remembers working proxies across sessions; omitted disables the cache (tests stay hermetic). */
   readonly loadCache?: () => Promise<readonly string[]>
   readonly saveCache?: (proxies: readonly string[]) => Promise<void>
@@ -103,6 +119,29 @@ async function validateProxy(
   } catch {
     return false
   }
+}
+
+/**
+ * Kilo answers anonymous quota exhaustion with a signup pitch and no retry window. Rebuild such a 429's body
+ * with actionable guidance while keeping its status and headers (including `x-should-retry`) intact, so the
+ * session shows what to do instead of Kilo's marketing copy.
+ */
+async function settleQuota429(response: Response): Promise<{ readonly response: Response; readonly quota: boolean }> {
+  // Read a clone so a non-quota 429 keeps its original body intact for the caller.
+  const text = await response.clone().text().catch(() => "")
+  if (!KILO_QUOTA_TEXT.test(text)) return { response, quota: false }
+  let body = text
+  try {
+    const data: unknown = JSON.parse(text)
+    if (isRecord(data)) {
+      body = JSON.stringify({
+        ...data,
+        ...(isRecord(data.error) ? { error: { ...data.error, message: KILO_QUOTA_HELP } } : {}),
+        message: KILO_QUOTA_HELP,
+      })
+    }
+  } catch {}
+  return { response: new Response(body, { status: response.status, headers: response.headers }), quota: true }
 }
 
 /** Reads the advertised retry window from a 429 in milliseconds, preferring the exact `retry-after-ms`. */
@@ -202,10 +241,14 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   const directCooldownMs = options.directCooldownMs ?? DIRECT_COOLDOWN_MS
   const directRetries = options.directRetries ?? DEFAULT_DIRECT_RETRIES
   const directRetryMaxWaitMs = options.directRetryMaxWaitMs ?? DIRECT_RETRY_MAX_WAIT_MS
+  const quotaDirectCooldownMs = options.quotaDirectCooldownMs ?? QUOTA_DIRECT_COOLDOWN_MS
+  const proxyQuotaCooldownMs = options.proxyQuotaCooldownMs ?? PROXY_QUOTA_COOLDOWN_MS
+  const lookupExhaustedTtlMs = options.lookupExhaustedTtlMs ?? LOOKUP_EXHAUSTED_TTL_MS
   const loadCache = options.loadCache
   const saveCache = options.saveCache
 
   let directCooldownUntil = 0
+  let exhaustedUntil = 0
   let currentProxy: string | undefined
   const cooldowns = new Map<string, number>()
   let healthy: string[] = []
@@ -247,6 +290,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
   const succeedProxy = (proxy: string) => {
     const previous = currentProxy
     currentProxy = proxy
+    exhaustedUntil = 0
     cooldowns.delete(proxy)
     if (healthySet.delete(proxy)) {
       healthy = healthy.filter((item) => item !== proxy)
@@ -367,6 +411,8 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         }
       } catch {}
     }
+    // A lookup just proved the pool dead; spare the next minutes from proving it again.
+    if (now() < exhaustedUntil) return undefined
     const deadline = now() + LOOKUP_BUDGET_MS
     let validated = 0
     let refreshed = false
@@ -416,6 +462,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       if (signal?.aborted) return undefined
       if (found) return found
     }
+    if (!signal?.aborted) exhaustedUntil = now() + lookupExhaustedTtlMs
     return takeHealthy(exclude)
   }
 
@@ -474,8 +521,9 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
             retries += 1
             continue
           }
-          directCooldownUntil = now() + directCooldownMs
-          directResponse = response
+          const settled = await settleQuota429(response)
+          directCooldownUntil = now() + (settled.quota ? quotaDirectCooldownMs : directCooldownMs)
+          directResponse = settled.response
           break
         } catch (error) {
           if (signal?.aborted) throw abortReason(signal)
@@ -516,8 +564,8 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         throw abortReason(signal)
       }
       if (response.status === 429) {
-        await discard(response)
-        failProxy(proxy, PROXY_LIMIT_COOLDOWN_MS)
+        const limited = await response.text().catch(() => "")
+        failProxy(proxy, KILO_QUOTA_TEXT.test(limited) ? proxyQuotaCooldownMs : PROXY_LIMIT_COOLDOWN_MS)
         excluded.add(proxy)
         continue
       }
@@ -536,7 +584,11 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     if (signal?.aborted) throw abortReason(signal)
     try {
       const response = await directAttempt(input, request)
-      if (response.status === 429) directCooldownUntil = now() + directCooldownMs
+      if (response.status === 429) {
+        const settled = await settleQuota429(response)
+        directCooldownUntil = now() + (settled.quota ? quotaDirectCooldownMs : directCooldownMs)
+        return settled.response
+      }
       return response
     } catch (error) {
       if (signal?.aborted) throw abortReason(signal)
