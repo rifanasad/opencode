@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { createKiloProxyFetch, proxyHeaderTimeoutMsForBody } from "@opencode/core/kilo-proxy"
-import { normalizeProxy, parseProxyJson, parseProxyText } from "@opencode/core/kilo-proxy-sources"
+import { loadDefaultCandidates, normalizeProxy, parseProxyJson, parseProxyText } from "@opencode/core/kilo-proxy-sources"
 
 const direct = "https://api.kilo.ai/api/gateway/chat/completions"
 const proxy1 = "198.51.100.1:8080"
@@ -802,6 +802,138 @@ describe("Kilo proxy fetch", () => {
     expect(await response.text()).toBe("large via proxy")
   })
 
+  test("retries a transient validation failure after the network recovers", async () => {
+    let time = 0
+    let networkUp = false
+    let validations = 0
+    const mock = mockFetch((call) =>
+      call.proxy === undefined ? quota429() : status(200, "via recovered proxy"),
+    )
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => {
+        validations += 1
+        if (!networkUp) throw new TypeError("Unable to connect. Is the computer able to access the url?")
+        return true
+      },
+      now: () => time,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(first.status).toBe(503)
+    expect(await first.json()).toMatchObject({ error: { code: "KILO_PROXY_UNAVAILABLE" } })
+
+    networkUp = true
+    time += 10_000
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(second.status).toBe(200)
+    expect(await second.text()).toBe("via recovered proxy")
+    expect(validations).toBe(2)
+  })
+
+  test("keeps using a remembered cache proxy after a transient validation failure", async () => {
+    let time = 0
+    let networkUp = false
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return quota429()
+      if (call.proxy === proxyURL(proxy1)) return status(200, "via cached proxy")
+      return status(429, "public proxy limited")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy2],
+      validate: async (proxy) => {
+        if (proxy === proxyURL(proxy1)) {
+          if (!networkUp) throw new TypeError("Unable to connect.")
+          return true
+        }
+        return false
+      },
+      loadCache: async () => [proxyURL(proxy1)],
+      saveCache: async () => {},
+      now: () => time,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(first.status).toBe(503)
+
+    networkUp = true
+    time += 10_000
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(second.status).toBe(200)
+    expect(await second.text()).toBe("via cached proxy")
+    expect(mock.calls.filter((call) => call.proxy !== undefined).at(-1)?.proxy).toBe(proxyURL(proxy1))
+  })
+
+  test("recovers after a proxy transport failure instead of locking the pool for minutes", async () => {
+    let time = 0
+    let proxyUp = false
+    const mock = mockFetch((call) => {
+      if (call.proxy === undefined) return quota429()
+      if (!proxyUp) throw new TypeError("Unable to connect. Is the computer able to access the url?")
+      return status(200, "via recovered proxy")
+    })
+    const proxyFetch = createKiloProxyFetch({
+      fetch: mock.fetch,
+      loadCandidates: async () => [proxy1],
+      validate: async () => true,
+      now: () => time,
+    })
+
+    const first = await proxyFetch(direct, { method: "POST", body: "{}" })
+    expect(first.status).toBe(503)
+
+    proxyUp = true
+    time += 40_000
+    const second = await proxyFetch(direct, { method: "POST", body: "{}" })
+
+    expect(second.status).toBe(200)
+    expect(await second.text()).toBe("via recovered proxy")
+  })
+
+})
+
+describe("Kilo proxy source loading", () => {
+  test("retries transient source failures and caches the merged pool", async () => {
+    const proxy = "http://198.51.100.1:8080"
+    let mode: "permanent" | "transient" | "cached" = "permanent"
+    let calls = 0
+    const attempts = new Map<string, number>()
+    const fetchImpl = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : input.toString()
+        if (mode === "cached") throw new Error("cached pool must not refetch sources")
+        calls += 1
+        if (mode === "permanent") return status(404)
+        const attempt = (attempts.get(url) ?? 0) + 1
+        attempts.set(url, attempt)
+        if (attempt === 1) throw new TypeError("Unable to connect.")
+        if (url.includes("raw.githubusercontent.com") && !url.endsWith(".txt"))
+          return Response.json([
+            { protocol: "http", host: "198.51.100.1", port: 8080, timeout: 1, score: 1, https: false },
+          ])
+        return new Response("198.51.100.1:8080\n", { status: 200 })
+      },
+      { preconnect: () => {} },
+    )
+
+    expect(await loadDefaultCandidates(fetchImpl)).toEqual([])
+    expect(calls).toBe(5)
+
+    mode = "transient"
+    calls = 0
+    attempts.clear()
+    expect(await loadDefaultCandidates(fetchImpl)).toEqual([proxy])
+    expect(calls).toBe(10)
+
+    mode = "cached"
+    calls = 0
+    expect(await loadDefaultCandidates(fetchImpl)).toEqual([proxy])
+    expect(calls).toBe(0)
+  })
 })
 
 describe("Kilo proxy list parsing", () => {

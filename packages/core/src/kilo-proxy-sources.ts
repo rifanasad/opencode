@@ -8,8 +8,30 @@ export interface ProxySource {
 }
 
 const SOURCE_TIMEOUT_MS = 10_000
+const SOURCE_RETRY_BASE_MS = 250
+const SOURCE_RETRIES = 2
 const SOURCE_CACHE_MS = 10 * 60_000
 export const KILO_PROXY_USER_AGENT = "opencode-kilo-proxy/1.0"
+
+function isTransientSourceStatus(status: number) {
+  return status === 408 || status === 425 || status === 429 || status >= 500
+}
+
+function wait(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener("abort", done, { once: true })
+  })
+}
 
 export const KILO_PROXY_SOURCES: readonly ProxySource[] = [
   {
@@ -172,24 +194,29 @@ async function fetchSource(
   source: ProxySource,
   signal?: AbortSignal,
 ): Promise<readonly string[]> {
-  const timeout = AbortSignal.timeout(SOURCE_TIMEOUT_MS)
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-  try {
-    const response = await fetchImpl(source.url, {
-      headers: {
-        accept: source.format === "json" ? "application/json" : "text/plain",
-        "user-agent": KILO_PROXY_USER_AGENT,
-      },
-      signal: combined,
-    })
-    if (!response.ok) {
+  for (let attempt = 0; attempt <= SOURCE_RETRIES; attempt++) {
+    if (signal?.aborted) return []
+    const timeout = AbortSignal.timeout(SOURCE_TIMEOUT_MS)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    let retryable = false
+    try {
+      const response = await fetchImpl(source.url, {
+        headers: {
+          accept: source.format === "json" ? "application/json" : "text/plain",
+          "user-agent": KILO_PROXY_USER_AGENT,
+        },
+        signal: combined,
+      })
+      if (response.ok) return source.parse(await response.text())
+      retryable = isTransientSourceStatus(response.status)
       await discard(response)
-      return []
+    } catch {
+      retryable = true
     }
-    return source.parse(await response.text())
-  } catch {
-    return []
+    if (!retryable || signal?.aborted || attempt === SOURCE_RETRIES) return []
+    await wait(SOURCE_RETRY_BASE_MS * 2 ** attempt, signal)
   }
+  return []
 }
 
 function interleave(lists: readonly (readonly string[])[]): string[] {

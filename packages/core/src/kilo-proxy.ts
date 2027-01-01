@@ -12,11 +12,16 @@ const DIRECT_COOLDOWN_MS = 60_000
 const QUOTA_DIRECT_COOLDOWN_MS = 5 * 60_000
 const PROXY_QUOTA_COOLDOWN_MS = 30 * 60_000
 const PROXY_COOLDOWN_MS = 5 * 60_000
+// Transport failures can mean a briefly unreachable network rather than a dead exit IP.
+const PROXY_TRANSPORT_COOLDOWN_MS = 30_000
 const VALIDATION_FAILURE_COOLDOWN_MS = 10 * 60_000
+const VALIDATION_UNREACHABLE_COOLDOWN_MS = 5_000
 const HEALTHY_TTL_MS = 5 * 60_000
 // A lookup that proved the pool dead spares the next few minutes from repeating it, which matters when a
 // team fires parallel Kilo requests through one exhausted IP.
 const LOOKUP_EXHAUSTED_TTL_MS = 3 * 60_000
+// A lookup interrupted by local connectivity problems must not lock out the next request for minutes.
+const LOOKUP_TRANSIENT_TTL_MS = 5_000
 // Public proxies are mostly dead or slow, so a lookup validates wide concurrent batches before giving up.
 const LOOKUP_BUDGET_MS = 25_000
 const MAX_VALIDATIONS_PER_LOOKUP = 640
@@ -45,6 +50,11 @@ const KILO_PROXY_UNAVAILABLE_MESSAGE =
   "Kilo could not be reached through the direct connection or any proxy. Try again shortly or choose a non-Kilo model."
 
 type FetchInput = Parameters<typeof fetch>[0]
+
+interface LookupOutcomes {
+  rejected: number
+  transportFailure: boolean
+}
 
 export interface KiloProxyOptions {
   /** Fetch implementation used for direct, source, validation and proxied requests. Defaults to global fetch. */
@@ -125,26 +135,27 @@ async function validateProxy(
 ): Promise<boolean> {
   const timeout = AbortSignal.timeout(timeoutMs)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+  const response = await fetchImpl(KILO_CHAT_URL, {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      "user-agent": KILO_PROXY_USER_AGENT,
+    },
+    body: KILO_VALIDATION_PROBE,
+    proxy,
+    signal: combined,
+    timeout: false,
+  })
+  if (response.status !== 200) {
+    await discard(response)
+    return false
+  }
   try {
-    const response = await fetchImpl(KILO_CHAT_URL, {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        "user-agent": KILO_PROXY_USER_AGENT,
-      },
-      body: KILO_VALIDATION_PROBE,
-      proxy,
-      signal: combined,
-      timeout: false,
-    })
-    if (response.status !== 200) {
-      await discard(response)
-      return false
-    }
     const data: unknown = await response.json()
     return isRecord(data) && Array.isArray(data.choices) && data.choices.length > 0
-  } catch {
+  } catch (error) {
+    if (combined.aborted) throw error
     return false
   }
 }
@@ -401,7 +412,12 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     return poolRefresh
   }
 
-  const validateBatch = (candidates: readonly string[], signal: AbortSignal | undefined, timeoutMs: number) =>
+  const validateBatch = (
+    candidates: readonly string[],
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    outcomes: LookupOutcomes,
+  ) =>
     new Promise<string | undefined>((resolve) => {
       if (candidates.length === 0) {
         resolve(undefined)
@@ -427,10 +443,11 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
       for (const proxy of candidates) {
         void (async () => {
           let ok = false
+          let unreachable = false
           try {
             ok = await validate(proxy, signal)
           } catch {
-            ok = false
+            unreachable = true
           }
           if (ok) {
             if (!settled) {
@@ -438,8 +455,12 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
             } else if (!signal?.aborted) {
               markHealthy(proxy)
             }
-          } else if (!signal?.aborted) {
-            cool(proxy, VALIDATION_FAILURE_COOLDOWN_MS)
+          } else {
+            if (unreachable) outcomes.transportFailure = true
+            else if (!signal?.aborted) outcomes.rejected += 1
+            if (!signal?.aborted) {
+              cool(proxy, unreachable ? VALIDATION_UNREACHABLE_COOLDOWN_MS : VALIDATION_FAILURE_COOLDOWN_MS)
+            }
           }
           remaining -= 1
           if (remaining === 0) finish(undefined)
@@ -487,6 +508,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
     }
     try {
       if (validationSignal.aborted) return undefined
+      const outcomes: LookupOutcomes = { rejected: 0, transportFailure: false }
       let validated = 0
       let refreshed = false
       let poolLoad: Promise<boolean> | undefined
@@ -508,6 +530,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
           candidates,
           validationSignal,
           Math.min(VALIDATION_TIMEOUT_MS, Math.max(1, Math.ceil(remainingBudget))),
+          outcomes,
         ).catch(() => undefined)
       }
       const waitForWorking = (tasks: readonly Promise<string | undefined>[]) =>
@@ -564,7 +587,11 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         let poolLaunched = false
         const poolTask = poolPromise
           .then((ok) => {
-            if (!ok || validationSignal.aborted) return undefined
+            if (!ok) {
+              if (!validationSignal.aborted) outcomes.transportFailure = true
+              return undefined
+            }
+            if (validationSignal.aborted) return undefined
             const capacity = Math.min(VALIDATION_BATCH_SIZE, MAX_VALIDATIONS_PER_LOOKUP - validated)
             if (capacity <= 0) return undefined
             const poolBatch: string[] = []
@@ -578,7 +605,10 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
             poolLaunched = true
             return runBatch(poolBatch)
           })
-          .catch(() => undefined)
+          .catch(() => {
+            outcomes.transportFailure = true
+            return undefined
+          })
         const tasks: Promise<string | undefined>[] = [poolTask]
         if (cacheBatch.length > 0) tasks.push(cacheTask)
         const found = await waitForWorking(tasks)
@@ -589,7 +619,15 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
         if (validationSignal.aborted) return undefined
         if (cacheBatch.length === 0 && !poolLaunched) break
       }
-      if (!signal?.aborted) exhaustedUntil = now() + lookupExhaustedTtlMs
+      if (!signal?.aborted) {
+        const interrupted = deadline.signal.aborted && !signal?.aborted
+        const provenExhausted =
+          outcomes.rejected > 0 &&
+          !outcomes.transportFailure &&
+          !interrupted &&
+          validated < MAX_VALIDATIONS_PER_LOOKUP
+        exhaustedUntil = now() + (provenExhausted ? lookupExhaustedTtlMs : LOOKUP_TRANSIENT_TTL_MS)
+      }
       return takeHealthy(exclude)
     } finally {
       onCleanup()
@@ -689,7 +727,7 @@ export function createKiloProxyFetch(options: KiloProxyOptions = {}): typeof glo
           throw abortReason(signal)
         }
         lastError = error
-        failProxy(proxy)
+        failProxy(proxy, PROXY_TRANSPORT_COOLDOWN_MS)
         excluded.add(proxy)
         continue
       }
