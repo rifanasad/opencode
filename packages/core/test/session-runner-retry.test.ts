@@ -40,6 +40,16 @@ const certificate = new AIError({
     code: "DEPTH_ZERO_SELF_SIGNED_CERT",
   }),
 })
+const refusedRateLimit = new AIError({
+  reason: new AIError.RateLimit({
+    message: "Quota exhausted",
+    http: new HttpContext({
+      url: "https://api.kilo.ai/api/gateway/chat/completions",
+      status: 429,
+      headers: { "x-should-retry": "false" },
+    }),
+  }),
+})
 
 const input = (cause: AIError) => ({
   cause,
@@ -104,6 +114,14 @@ describe("SessionRunnerRetry.policy", () => {
       for (let i = 0; i < 5; i++)
         timeoutResults.push((yield* timeoutPolicy({ ...input(timeout), maxRetries: 4 })).retry)
       expect(timeoutResults).toEqual([...Array(4).fill(true), false])
+    }),
+  )
+
+  it.effect("does not retry a rate limit when the provider says not to", () =>
+    Effect.gen(function* () {
+      expect(refusedRateLimit.isRetryable).toBe(false)
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      expect((yield* policy(input(refusedRateLimit))).retry).toBe(false)
     }),
   )
 

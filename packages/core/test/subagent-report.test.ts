@@ -1,6 +1,6 @@
 import type { FileSystem } from "@opencode/core/filesystem"
 import { describe, expect } from "bun:test"
-import { AIError } from "@opencode/ai/effect"
+import { AIError, HttpContext } from "@opencode/ai/effect"
 import { Agent } from "@opencode/core/agent"
 import { Automation } from "@opencode/schema/automation"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
@@ -318,6 +318,48 @@ describe("SubagentReport settlement", () => {
       expect(afterCancel).toHaveLength(2)
       expect(text(afterCancel[1])).toContain('state="cancelled"')
       expect(text(afterCancel[1])).toContain("Subagent cancelled")
+    }),
+  )
+
+  it.effect("gives the lead recovery steps when a child's model hits a usage limit", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const parent = sessionID("ses_limit_parent")
+      const child = sessionID("ses_limit_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], {
+        parent_id: parent,
+        agent: "explore",
+        model: { id: "kilo-auto/free", providerID: "kilo" },
+      })
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, () =>
+        Effect.fail(
+          new AIError({
+            reason: new AIError.RateLimit({
+              message: "Kilo free-tier quota for this IP is exhausted.",
+              http: new HttpContext({
+                url: "https://api.kilo.ai/api/gateway/chat/completions",
+                status: 429,
+                headers: { "x-should-retry": "false" },
+              }),
+            }),
+          }),
+        ),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(child)
+      yield* execution.awaitIdle(child)
+      const reports = yield* SessionInbox.list(database.db, parent)
+      expect(reports).toHaveLength(1)
+      expect(text(reports[0])).toContain('state="error"')
+      expect(text(reports[0])).toContain("quota for this IP is exhausted")
+      expect(text(reports[0])).toContain("kilo/kilo-auto/free")
+      expect(text(reports[0])).toContain(`sessionID ${child}`)
+      expect(text(reports[0])).toContain("different `model`")
     }),
   )
 
@@ -1526,7 +1568,7 @@ function buildExecution(scope: Scope.Scope, drain: Drain) {
 type SeedValues = Partial<
   Pick<
     typeof SessionTable.$inferInsert,
-    "time_suspended" | "resume_attempts" | "parent_id" | "title" | "revert" | "metadata"
+    "time_suspended" | "resume_attempts" | "parent_id" | "title" | "revert" | "metadata" | "model"
   >
 > & { readonly agent?: string }
 

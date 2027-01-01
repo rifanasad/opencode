@@ -83,6 +83,7 @@ const pluginSupervisor = (captured: Ref.Ref<CodeModeAgents.Implementation | unde
       FSUtil.node,
       Global.node,
       Job.node,
+      KV.node,
       Location.node,
       Model.node,
       Permission.node,

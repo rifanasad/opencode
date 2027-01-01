@@ -67,6 +67,12 @@ const memberPrefix = (leadID: SessionSchema.ID) => `team:${leadID}:member:`
 const memberKey = (leadID: SessionSchema.ID, memberID: SessionSchema.ID) =>
   `${memberPrefix(leadID)}${memberID}`
 
+/** The shared plan recorded for a team, if any; the subagent tool briefs new members with it. */
+export const readPlan = (kv: KV.Interface, leadID: SessionSchema.ID) =>
+  kv.get(planKey(leadID)).pipe(
+    Effect.map((value) => (value === undefined ? undefined : Option.getOrUndefined(decodePlan(value))?.plan)),
+  )
+
 const roleOf = (session: Pick<SessionSchema.Info, "title" | "agent">) =>
   session.title?.trim() || session.agent || "member"
 

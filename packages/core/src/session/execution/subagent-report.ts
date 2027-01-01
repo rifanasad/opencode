@@ -14,8 +14,31 @@ import { SubagentCompletion } from "../subagent-completion.js"
 
 export type Outcome =
   | { readonly type: "succeeded" }
-  | { readonly type: "failed"; readonly error: { readonly message: string } }
+  | { readonly type: "failed"; readonly error: { readonly type?: string; readonly message: string } }
   | { readonly type: "interrupted"; readonly reason: "user" | "shutdown" }
+
+const LIMIT_ERROR_TYPE = /rate-limit|quota|-limit$/
+
+const modelLabel = (model: SessionSchema.Info["model"]) => {
+  if (model === undefined) return undefined
+  return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
+}
+
+/** A child's failed turn, with concrete recovery steps when its model hit a rate or usage limit. */
+const failureBody = (
+  sessionID: SessionSchema.ID,
+  error: { readonly type?: string; readonly message: string },
+  model: SessionSchema.Info["model"],
+) => {
+  if (error.type === undefined || !LIMIT_ERROR_TYPE.test(error.type)) return error.message
+  const label = modelLabel(model)
+  return [
+    error.message,
+    "",
+    `This subagent's model${label === undefined ? "" : ` (${label})`} hit a rate or usage limit. Its session is preserved.`,
+    `Retry later by calling \`subagent\` with sessionID ${sessionID} and a follow-up prompt, or pass a different \`model\` to retry now. Continue other team work meanwhile instead of spinning on this member.`,
+  ].join("\n")
+}
 
 export type Period = {
   readonly startedSeq: number
@@ -114,8 +137,9 @@ export const make = (deps: Deps) => {
     outcome: SettleOutcome,
     startedSeq: number | undefined,
     mode: "background" | "none",
+    model: SessionSchema.Info["model"],
   ): Effect.fn.Return<{ readonly status: Exclude<Job.Status, "running">; readonly body: string } | undefined> {
-    if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
+    if (outcome.type === "failed") return { status: "error", body: failureBody(sessionID, outcome.error, model) }
     if (outcome.type === "interrupted") return { status: "cancelled", body: "Subagent cancelled" }
     // A corrupt message row must not abort the release or skip the outbox row.
     const assistants = yield* deps.store
@@ -258,7 +282,7 @@ export const make = (deps: Deps) => {
       const resolved =
         options.outcome === "cancelled"
           ? ({ status: "cancelled" as const, body: "Subagent cancelled" } as const)
-          : yield* resolveBody(sessionID, record.outcome, record.startedSeq, jobState.mode)
+          : yield* resolveBody(sessionID, record.outcome, record.startedSeq, jobState.mode, child.model)
       if (!resolved) {
         held.delete(sessionID)
         if (jobState.mode === "background") yield* deps.jobs.completeBackground(jobState.notificationID)
@@ -478,7 +502,7 @@ export const make = (deps: Deps) => {
           }
           return
         }
-        const resolved = yield* resolveBody(sessionID, outcome, cursor, jobState.mode)
+        const resolved = yield* resolveBody(sessionID, outcome, cursor, jobState.mode, child.model)
         if (!resolved) return
         const recovery =
           jobState.mode === "background"

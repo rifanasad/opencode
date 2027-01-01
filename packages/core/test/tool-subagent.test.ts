@@ -58,7 +58,7 @@ const overrideModel = Model.Ref.make({
 })
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
 const teamMemberLine =
-  "You are a member of your lead's team. Use the `team` tool (action: `update`) to send brief progress or blocker updates to your lead while you work; your final response is your report."
+  "You are a member of your lead's team. Use the `team` tool: action `roster` reads the shared plan and your teammates; action `update` sends brief progress or blocker updates to your lead. Your final response is your report to the lead."
 
 const outputSessionID = (value: unknown) =>
   Schema.decodeUnknownSync(Schema.Struct({ sessionID: Session.ID }))(value).sessionID
@@ -141,6 +141,7 @@ const subagentPluginSupervisor = makeLocationNode({
     Permission.node,
     Session.node,
     Job.node,
+    KV.node,
     SubagentJob.node,
     Tool.node,
     PluginHooks.node,
@@ -157,6 +158,7 @@ const nodes = LayerNode.group([
   SessionStore.node,
   FSUtil.node,
   Global.node,
+  KV.node,
   SubagentJob.node,
 ])
 const replacements = [
@@ -172,7 +174,7 @@ const completionLLM = TestLLM.layer({ fallback: TestLLM.text(childText, "complet
 const completionIt = testEffect(
   Layer.merge(
     completionLLM,
-    AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node, KV.node]), [
+    AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node]), [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       PluginSupervisor.node.replace(subagentPluginSupervisor),
@@ -811,6 +813,68 @@ describe("SubagentTool", () => {
             output: { status: "running" },
             metadata: { sessionID: childID, status: "running" },
           })
+        }),
+      ),
+    ),
+  )
+
+  it.live("briefs a new member with the shared team plan and does not repeat it on follow-ups", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const kv = yield* KV.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          const plan = "Ship the Kilo quota fix.\nThen verify the team loop."
+          yield* kv.set(`team:${parent.id}:plan`, { plan, updatedAt: Date.now() })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+
+          const spawned = yield* executeTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-subagent-plan",
+              name: SubagentTool.name,
+              input: { agent: "reviewer", description: "review", prompt: "review this" },
+            },
+          })
+          const childID = outputSessionID(spawned.metadata)
+          const followUp = yield* executeTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-subagent-plan-follow-up",
+              name: SubagentTool.name,
+              input: {
+                agent: "reviewer",
+                description: "follow up",
+                prompt: "continue this",
+                sessionID: childID,
+                model: "",
+              },
+            },
+          })
+
+          expect(outputSessionID(followUp.metadata)).toBe(childID)
+          expect(
+            (yield* sessions.inbox(childID)).flatMap((message) =>
+              message.type === "user" ? [message.payload.text] : [],
+            ),
+          ).toEqual([
+            [
+              "You are a subagent spawned by another session.",
+              teamMemberLine,
+              "Shared team plan from your lead:",
+              plan,
+              "review this",
+            ].join("\n"),
+            "continue this",
+          ])
         }),
       ),
     ),

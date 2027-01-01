@@ -11,6 +11,7 @@ import { Agent } from "../../agent.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { Config } from "../../config.js"
 import { Job } from "../../job.js"
+import { KV } from "../../kv.js"
 import { Model } from "../../model.js"
 import { readRecent } from "../../model-preference.js"
 import { Permission } from "../../permission.js"
@@ -19,8 +20,12 @@ import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
+import { TeamTool } from "./team.js"
 
 export const name = "subagent"
+
+/** Caps the lead's shared plan injected into a new member's opening brief. */
+const PLAN_BRIEF_MAX = 4000
 
 export const backgroundResult = (sessionID: SessionSchema.ID) => ({
   sessionID,
@@ -65,6 +70,7 @@ export const description = [
   'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message when the child goes idle.',
   "TEAM RECRUITMENT: When the user asks you to use a subagent or subagents, delegate, or form a team, you are the team lead. Plan the work, define distinct roles, and recruit a team of 2-4 members by calling this tool in parallel in the same turn. Give each member a role-named description and a complete brief in prompt. Keep a roster of each member's sessionID, role, assignment, and status. Continue useful lead work while they run; do not duplicate delegated work or end the task after launching the team. When the `team` tool is available, record the shared plan with `team` action `plan`, check live status with `team` action `roster`, and members send brief progress or blocker updates with `team` action `update`.",
   "Each member starts with fresh context, so include all relevant context and instructions when you don't pass a sessionID. Reuse an existing member with sessionID for follow-ups, revisions, or more work.",
+  "If a member's report says its model hit a rate or usage limit, do not retry it in a loop: continue other team work and follow up with that sessionID later, or retry now with a different `model`.",
   "Integrate and verify every member's result before your final answer. Use a single member only for a genuinely small one-off task or when the user explicitly asks for one.",
   "Do not sleep, poll, or proactively check on a member's progress; reports wake you when a member goes idle.",
 ].join("\n")
@@ -79,6 +85,7 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
+    const kv = yield* KV.Service
     const fs = yield* FSUtil.Service
     const global = yield* Global.Service
 
@@ -208,15 +215,27 @@ export const Plugin = {
               const teamPrompt = Permission.Policy.isActionDenied(childPolicy, "team")
                 ? []
                 : [
-                    "You are a member of your lead's team. Use the `team` tool (action: `update`) to send brief progress or blocker updates to your lead while you work; your final response is your report.",
+                    "You are a member of your lead's team. Use the `team` tool: action `roster` reads the shared plan and your teammates; action `update` sends brief progress or blocker updates to your lead. Your final response is your report to the lead.",
                   ]
+              // A plan recorded before recruitment briefs the member up front; one recorded later stays
+              // reachable through the roster the member prompt points at.
+              const plan = existing === undefined ? yield* TeamTool.readPlan(kv, context.sessionID) : undefined
+              const planBrief =
+                plan === undefined
+                  ? []
+                  : [
+                      `Shared team plan from your lead${plan.length > PLAN_BRIEF_MAX ? " (truncated; read the full plan with team action roster)" : ""}:`,
+                      plan.length > PLAN_BRIEF_MAX ? `${plan.slice(0, PLAN_BRIEF_MAX)}…` : plan,
+                    ]
 
               yield* sessions
                 .prompt({
                   sessionID: child.id,
                   text:
                     existing === undefined
-                      ? ["You are a subagent spawned by another session.", ...teamPrompt, input.prompt].join("\n")
+                      ? ["You are a subagent spawned by another session.", ...teamPrompt, ...planBrief, input.prompt].join(
+                          "\n",
+                        )
                       : input.prompt,
                   ...(running ? {} : { resume: false }),
                 })
